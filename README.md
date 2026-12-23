@@ -37,7 +37,7 @@ session json:
 ```
 
 item kinds: `pairwise` {prompt,a,b}, `verdict`/`choice`/`image-verdict`
-{prompt, options[], subject?, image_url?}, `rating` {prompt,min,max},
+{prompt, options[], subject?, image_url?, images[] (member grid)}, `rating` {prompt,min,max},
 `note` {prompt}. payload fields beyond those round-trip untouched.
 sealed data (a/b mappings, model names) never goes in — keep it with the
 creating agent and join on item_id when reading results.
@@ -46,6 +46,9 @@ api: `POST /api/sessions`, `GET /api/sessions`,
 `GET /api/sessions/<id>`, `GET /api/sessions/<id>/results`,
 `POST /api/sessions/<id>/responses`, `POST /api/sessions/<id>/done|close|reopen`.
 bearer agent token, or oz session cookie. full spec: `docs/spec.md`.
+item images can live on the box under `media/` beside the db
+(outside the deploy dist, never in git) and are served at `/media/…`
+(image types only, traversal refused; memes, no separate gate).
 agents can also reach it through casu-mcp (`elicit_*` tools at
 mcp.casuconsulto.click/elicit), which holds the token server-side.
 

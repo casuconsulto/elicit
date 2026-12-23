@@ -68,6 +68,10 @@ class ElicitTest(unittest.TestCase):
                 {"kind": "rating", "payload": {"prompt": "how good", "min": 1, "max": 5}},
                 {"kind": "image-verdict", "payload": {"prompt": "label ok?",
                  "image_url": "https://example.invalid/x.png"}},
+                {"kind": "image-verdict", "payload": {"prompt": "one group?",
+                 "images": ["/media/reaction-families/aa/a.jpg",
+                            "/media/reaction-families/bb/b.jpg"],
+                 "options": ["group-right", "split", "merge-note"]}},
             ]})
         self.assertEqual(code, 201, body)
         # duplicate refused, bad kind refused
@@ -100,7 +104,7 @@ class ElicitTest(unittest.TestCase):
                                  token="test-agent-token")
         res = json.loads(body)
         self.assertEqual(res["status"], "done")
-        self.assertEqual(res["progress"], {"answered": 2, "total": 4})
+        self.assertEqual(res["progress"], {"answered": 2, "total": 5})
         self.assertEqual(res["verdicts"][0]["value"], {"choice": "b"})
         code, body, _ = self.req("GET", "/healthz")
         self.assertEqual(code, 200)
@@ -115,6 +119,20 @@ class ElicitTest(unittest.TestCase):
         self.assertIn("https://elicit.casuconsulto.click/assets/og.png", body)
         self.assertNotIn("under development", body)
         self.assertNotIn("ratify.dev", body)
+        code, body, _ = self.req("GET", "/s/t1", cookie=cookie)
+        # member grid renders server-side, options labelled
+        self.assertIn('class="grid"', body)
+        self.assertIn("group-right", body)
+        # media route: image beside db served, traversal + non-image refused
+        media = os.path.join(self.tmp, "media", "reaction-families", "aa")
+        os.makedirs(media, exist_ok=True)
+        open(os.path.join(media, "a.jpg"), "wb").write(b"fake-jpeg")
+        code, _, headers = self.req(
+            "GET", "/media/reaction-families/aa/a.jpg")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["content-type"], "image/jpeg")
+        self.assertEqual(self.req("GET", "/media/../t.db")[0], 404)
+        self.assertEqual(self.req("GET", "/media/reaction-families/aa/a.txt")[0], 404)
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ oz says "done" in chat; the agent GETs results. no files change hands.
   kinds: pairwise {prompt, a, b, a_label?, b_label?},
   verdict {prompt, subject?, options[] default right/wrong/other},
   choice {prompt, options[]}, rating {prompt, min, max},
-  note {prompt}, image-verdict {prompt, image_url, options[]}.
+  note {prompt}, image-verdict {prompt, image_url?|images[] grid, options[]}.
   payload is opaque beyond the fields the renderer reads; unknown fields
   round-trip. sealed data (a/b mappings, model names) never enters the
   service — it stays with the creating agent.
@@ -82,6 +82,9 @@ the rename). static fallback: session export json via results endpoint.
 ## migration path
 
 - markus a/b: 12 pairwise items, a/b labels only, mapping sealed outside.
-- ratification/groups: image-verdict items reference images by url only;
-  collection derivatives stay unpublished until oz's hosting call —
-  until then those sessions wait or run against a local instance.
+- ratification/groups: image-verdict items reference images by url;
+  sampled member thumbs ship to `media/` beside the db on the box
+  (outside dist, never in git) and serve at `/media/…` — oz dec 22:
+  "dude it's a bunch of memes", no separate gate. first pool+sampler
+  session: tools/groups_session.py materializes groups-families-1
+  (96 largest families, stratified by kind) from families.json.

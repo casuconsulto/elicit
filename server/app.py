@@ -174,6 +174,9 @@ input[type=text],input[type=password],textarea{width:100%;padding:12px;font-size
 border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
 #bar{position:sticky;top:0;background:var(--bg);padding:10px 0;font-weight:700;z-index:2}
 a{color:var(--acc)}img{max-width:100%;border-radius:8px}.muted{opacity:.75}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:8px 0}
+@media(min-width:600px){.grid{grid-template-columns:repeat(4,1fr)}}
+.grid img{width:100%;aspect-ratio:1;object-fit:cover;display:block}
 .pill{position:fixed;right:10px;bottom:10px;background:var(--card);border:1px solid var(--line);
 border-radius:999px;padding:4px 12px;font-size:13px}
 """
@@ -239,8 +242,16 @@ def item_html(sess, item):
            f'<div><b>{item["position"]+1}.</b> {esc(p.get("prompt", ""))}</div>']
     if p.get("subject"):
         out.append(f'<div class="reply">{esc(p["subject"])}</div>')
-    if item["kind"] == "image-verdict" and p.get("image_url"):
-        out.append(f'<img src="{esc(p["image_url"])}" alt="{esc(p.get("alt", "item image"))}">')
+    if item["kind"] == "image-verdict":
+        imgs = p.get("images") or ([p["image_url"]] if p.get("image_url") else [])
+        if len(imgs) > 1:
+            cells = "".join(
+                f'<a href="{esc(u)}"><img src="{esc(u)}" loading="lazy" '
+                f'alt="{esc(p.get("alt", "sampled member"))} {n + 1} of {len(imgs)}"></a>'
+                for n, u in enumerate(imgs))
+            out.append(f'<div class="grid">{cells}</div>')
+        elif imgs:
+            out.append(f'<img src="{esc(imgs[0])}" alt="{esc(p.get("alt", "item image"))}">')
     if item["kind"] == "pairwise":
         for side in ("a", "b"):
             out.append(f'<div class="reply"><b>reply {side}</b>\n{esc(p.get(side, ""))}</div>')
@@ -320,6 +331,16 @@ class Handler(BaseHTTPRequestHandler):
                 ctype = {"png": "image/png", "svg": "image/svg+xml",
                          "webmanifest": "application/manifest+json"}.get(
                              fp.rsplit(".", 1)[-1], "text/plain")
+                return self.send_body(200, open(fp, "rb").read(), ctype)
+            return self.send_json(404, {"error": "not found"})
+        if path.startswith("/media/"):
+            base = os.path.abspath(env("MEDIA_DIR") or os.path.join(
+                os.path.dirname(os.path.abspath(CFG["db"])), "media"))
+            fp = os.path.abspath(os.path.join(base, path[len("/media/"):]))
+            ctype = {"jpg": "image/jpeg", "jpeg": "image/jpeg",
+                     "png": "image/png", "webp": "image/webp",
+                     "gif": "image/gif"}.get(fp.rsplit(".", 1)[-1].lower())
+            if ctype and fp.startswith(base + os.sep) and os.path.isfile(fp):
                 return self.send_body(200, open(fp, "rb").read(), ctype)
             return self.send_json(404, {"error": "not found"})
         if not auth_configured():
