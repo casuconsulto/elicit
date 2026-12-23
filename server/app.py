@@ -169,7 +169,9 @@ body[data-palette=glitch]{--acc:#ff5fd2}body[data-palette=amber]{--acc:#ffb454}
 .reply{white-space:pre-wrap;border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0}
 button,input[type=submit]{min-height:52px;padding:12px 20px;border-radius:10px;font-size:17px;
 border:2px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;margin:6px 6px 6px 0}
-button.sel{border-color:var(--acc);outline:2px solid var(--acc);font-weight:700}
+button.sel{border:3px solid var(--fg);outline:3px solid var(--acc);outline-offset:2px;
+background:var(--acc);color:#111;font-weight:800;text-decoration:underline;text-underline-offset:4px}
+button .mark{display:inline-block;min-width:1.2em;font-weight:900}
 input[type=text],input[type=password],textarea{width:100%;padding:12px;font-size:16px;
 border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
 #bar{position:sticky;top:0;background:var(--bg);padding:10px 0;font-weight:700;z-index:2}
@@ -182,18 +184,26 @@ border-radius:999px;padding:4px 12px;font-size:13px}
 """
 
 JS = """
+function markSelected(f,btn){
+ f.querySelectorAll('button[name=choice],button[name=rating]').forEach(b=>{
+  const on=b===btn;b.classList.toggle('sel',on);
+  b.setAttribute('aria-pressed',on?'true':'false');
+  const m=b.querySelector('.mark');if(m)m.textContent=on?'✓ ':'';});}
 document.querySelectorAll('form[data-ajax]').forEach(f=>{
- f.addEventListener('submit',async e=>{e.preventDefault();
+ f.addEventListener('submit',async e=>{
+  if(f.dataset.native)return;
+  e.preventDefault();
+  const btn=e.submitter;
+  if(btn&&(btn.name==='choice'||btn.name==='rating'))markSelected(f,btn);
   const fd=new FormData(f);
+  if(btn&&btn.name&&fd.get(btn.name)!==btn.value)fd.set(btn.name,btn.value);
   const r=await fetch(f.action,{method:'POST',body:new URLSearchParams(fd),
     headers:{'x-elicit-ajax':'1'}});
   if(r.ok){const d=await r.json();
-    f.querySelectorAll('button').forEach(b=>b.classList.toggle('sel',
-      b.value===fd.get('choice')||b.value===String(fd.get('rating'))));
     const bar=document.getElementById('bar');
     if(bar&&d.progress)bar.textContent='answered '+d.progress.answered+' / '+d.progress.total;
     const st=f.querySelector('.saved');if(st)st.textContent='saved ✓';
-  }else{f.submit()}})});
+  }else{f.dataset.native='1';f.requestSubmit(btn)}})});
 const t=document.getElementById('theme'),p=document.getElementById('palette');
 function apply(){document.body.dataset.theme=localStorage.elicitTheme||localStorage.ratifyTheme||'dark';
  document.body.dataset.palette=localStorage.elicitPalette||localStorage.ratifyPalette||'default';
@@ -235,6 +245,15 @@ def esc(x):
     return html.escape(str(x))
 
 
+def choice_button(name, value, label, selected):
+    cls = "sel" if selected else ""
+    pressed = "true" if selected else "false"
+    mark = "✓ " if selected else ""
+    return (f'<button class="{cls}" name="{name}" value="{esc(value)}" '
+            f'aria-pressed="{pressed}"><span class="mark" aria-hidden="true">'
+            f'{mark}</span>{esc(label)}</button>')
+
+
 def item_html(sess, item):
     p, resp = item["payload"], item["response"]
     cur = (resp or {}).get("value", {})
@@ -259,21 +278,20 @@ def item_html(sess, item):
             f'<input type="hidden" name="item_id" value="{esc(item["id"])}">']
     if item["kind"] == "pairwise":
         for side in ("a", "b"):
-            sel = " sel" if cur.get("choice") == side else ""
-            form.append(f'<button class="{sel}" name="choice" value="{side}">prefer {side}</button>')
+            form.append(choice_button("choice", side, f"prefer {side}",
+                                      cur.get("choice") == side))
     elif item["kind"] in ("verdict", "choice", "image-verdict"):
         opts = p.get("options") or ["right", "wrong", "other"]
         for o in opts:
-            sel = " sel" if cur.get("choice") == o else ""
-            form.append(f'<button class="{sel}" name="choice" value="{esc(o)}">{esc(o)}</button>')
+            form.append(choice_button("choice", o, o, cur.get("choice") == o))
     elif item["kind"] == "rating":
         for n in range(int(p.get("min", 1)), int(p.get("max", 5)) + 1):
-            sel = " sel" if cur.get("rating") == n else ""
-            form.append(f'<button class="{sel}" name="rating" value="{n}">{n}</button>')
+            form.append(choice_button("rating", n, n, cur.get("rating") == n))
     form.append(f'<textarea name="note" placeholder="note (optional)" rows="2">'
                 f'{esc((resp or {}).get("note", ""))}</textarea>')
     if item["kind"] == "note":
-        form.append('<button name="choice" value="noted">save note</button>')
+        form.append(choice_button("choice", "noted", "save note",
+                                  cur.get("choice") == "noted"))
     else:
         form.append('<span class="saved muted">' + ("saved ✓" if resp else "") + "</span>")
     form.append("</form>")
@@ -469,6 +487,11 @@ autocomplete="current-password"></label>
                         value["choice"] = form["choice"][0]
                     if form.get("rating"):
                         value["rating"] = int(form["rating"][0])
+                    kind_row = c.execute(
+                        "SELECT kind FROM items WHERE id=? AND session_id=?",
+                        (form["item_id"][0], sid)).fetchone()
+                    if kind_row and kind_row["kind"] != "note" and not value:
+                        return self.send_json(400, {"error": "choice required"})
                     save_response(c, sid, form["item_id"][0], value,
                                   form.get("note", [""])[0])
                     if self.headers.get("x-elicit-ajax") or self.headers.get("x-ratify-ajax"):

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -133,6 +134,51 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(headers["content-type"], "image/jpeg")
         self.assertEqual(self.req("GET", "/media/../t.db")[0], 404)
         self.assertEqual(self.req("GET", "/media/reaction-families/aa/a.txt")[0], 404)
+
+    def test_selected_state_all_kinds(self):
+        code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token", body={
+            "id": "t-sel", "title": "selected", "items": [
+                {"kind": "pairwise", "payload": {"prompt": "p", "a": "A", "b": "B"}},
+                {"kind": "verdict", "payload": {"prompt": "v", "options": ["right", "wrong"]}},
+                {"kind": "choice", "payload": {"prompt": "c", "options": ["red", "blue"]}},
+                {"kind": "rating", "payload": {"prompt": "r", "min": 1, "max": 5}},
+                {"kind": "image-verdict", "payload": {"prompt": "i",
+                 "images": ["/media/x.jpg"], "options": ["group-right", "split"]}},
+            ]})
+        self.assertEqual(code, 201, body)
+        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
+        cookie = headers["set-cookie"].split(";")[0]
+        answers = ["item_id=t-sel-1&choice=b", "item_id=t-sel-2&choice=wrong",
+                   "item_id=t-sel-3&choice=blue", "item_id=t-sel-4&rating=4",
+                   "item_id=t-sel-5&choice=split"]
+        for form in answers:
+            self.assertEqual(self.req("POST", "/s/t-sel/respond", cookie=cookie,
+                                      form=form)[0], 303)
+        # empty choice (the ajax submitter bug shape) refused, not counted
+        self.assertEqual(self.req("POST", "/s/t-sel/respond", cookie=cookie,
+                                  form="item_id=t-sel-1&note=x")[0], 400)
+        code, body, _ = self.req("GET", "/s/t-sel", cookie=cookie)
+        self.assertEqual(code, 200)
+        # exactly one selected per item, check marker + aria, not color alone
+        self.assertEqual(body.count('class="sel"'), 5)
+        self.assertEqual(body.count('aria-pressed="true"'), 5)
+        self.assertEqual(body.count('>✓ </span>'), 5)
+        for value in ("b", "wrong", "blue", "4", "split"):
+            self.assertRegex(body, r'class="sel" name="(?:choice|rating)" value="'
+                             + value + r'" aria-pressed="true"')
+        # ajax path must capture the clicked submitter into FormData
+        self.assertIn("e.submitter", body)
+        self.assertIn("fd.set(btn.name,btn.value)", body)
+        self.assertIn("markSelected(f,btn)", body)
+        # response round trip
+        code, body, _ = self.req("GET", "/api/sessions/t-sel/results",
+                                 token="test-agent-token")
+        res = json.loads(body)
+        self.assertEqual(res["progress"], {"answered": 5, "total": 5})
+        self.assertEqual([v["value"] for v in res["verdicts"]],
+                         [{"choice": "b"}, {"choice": "wrong"},
+                          {"choice": "blue"}, {"rating": 4},
+                          {"choice": "split"}])
 
 
 if __name__ == "__main__":
