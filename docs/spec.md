@@ -1,4 +1,7 @@
-# ratify — general oz feedback / ratification system
+# elicit — structured elicitation for oz
+
+renamed from ratify 2026-12-22 (oz: "call it elicit"): structured
+elicitation is the system; ratification is one session type.
 
 provenance: oz, 2026-12-22 21:46 cst: "we build a lot of things like this
 where you want to get reinforcement from me to figure out which way to do a
@@ -7,7 +10,8 @@ this with any general data, use the EC2 box, have an API for doing this work
 and submit live results to it, then i can just tell you okay i'm done and
 you can check it."
 
-replaces the recurring one-off surfaces (markus a/b judge, ratify.html,
+replaces the recurring one-off surfaces (markus a/b judge, the old
+ratify.html,
 groups.html, hn calibration, corrections) that each reinvented verdict
 capture, broke in the ios file viewer when js-rendered (static-first
 lesson, same night), and ended in export-json-by-hand.
@@ -59,20 +63,25 @@ session list -> list view (all items) or one-by-one (next unanswered).
 - oz ui writes: passcode (shared casu passcode hash) -> hmac session
   cookie. passkey enrollment is a later slice (per-host rp rule,
   kb/auth.md); passcode is the bootstrap/fallback meanwhile.
-- agent api: bearer token from ~/.config/ratify/agent-token, assembled
+- agent api: bearer token from ~/.config/elicit/agent-token, assembled
   into the box .env by the driver (env_files), never in git/chat/logs.
 - fails closed: unconfigured auth = 503, never a placeholder secret.
 
 ## storage / deploy
 
 per-service sqlite, typed tables, wal, one db on the box outside the
-deploy dist so redeploys never wipe responses. dev channel via driver
-(ratify.dev.casuconsulto.click), token observed live. prod flip is oz's
-call. static fallback: session export json via results endpoint.
+deploy dist so redeploys never wipe responses. canonical
+elicit.casuconsulto.click (service channel, unit elicit, db
+/srv/projects/elicit/elicit.db) + dev elicit.dev.casuconsulto.click
+(dev channel, unit dev-elicit, own db seeded from the pre-rename dev
+db; canonical db likewise seeded so live sessions survived the flip).
+ratify.dev redirects to canonical. env: ELICIT_SECRET /
+ELICIT_AGENT_TOKEN / ELICIT_CHANNEL (RATIFY_* read as fallback during
+the rename). static fallback: session export json via results endpoint.
 
 ## migration path
 
 - markus a/b: 12 pairwise items, a/b labels only, mapping sealed outside.
-- ratify/groups: image-verdict items reference images by url only;
+- ratification/groups: image-verdict items reference images by url only;
   collection derivatives stay unpublished until oz's hosting call —
   until then those sessions wait or run against a local instance.

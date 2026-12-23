@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""ratify — general oz feedback/ratification service.
+"""elicit — structured elicitation service for oz.
 
-agents create sessions of items over the api; oz taps verdicts in the ui;
+agents create sessions of items over the api (ratification is one
+session type; pairwise a/b, verdicts, ratings, notes, images are
+others); oz taps answers in the ui;
 responses save live to sqlite; oz says done, agent GETs results.
 stdlib only. server-rendered static-first ui (works with zero js),
 js enhancement for in-place saves. spec: docs/spec.md.
@@ -23,6 +25,11 @@ KINDS = {"pairwise", "verdict", "choice", "rating", "note", "image-verdict"}
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 CFG = {}
+
+
+def env(name):
+    """ELICIT_* primary; RATIFY_* fallback while consumers rename."""
+    return os.environ.get("ELICIT_" + name) or os.environ.get("RATIFY_" + name)
 
 
 def load_env(path):
@@ -131,13 +138,12 @@ def save_response(c, sid, item_id, value, note=""):
 # ---------- auth ----------
 def auth_configured():
     return bool(os.environ.get("CASU_UI_PASSCODE_HASH")
-                and os.environ.get("RATIFY_SECRET")
-                and os.environ.get("RATIFY_AGENT_TOKEN"))
+                and env("SECRET") and env("AGENT_TOKEN"))
 
 
 def session_cookie():
     exp = str(now() + 30 * 86400)
-    sig = hmac.new(os.environ["RATIFY_SECRET"].encode(), exp.encode(),
+    sig = hmac.new(env("SECRET").encode(), exp.encode(),
                    hashlib.sha256).hexdigest()
     return f"{exp}.{sig}"
 
@@ -145,7 +151,7 @@ def session_cookie():
 def cookie_ok(val):
     try:
         exp, sig = val.split(".", 1)
-        want = hmac.new(os.environ["RATIFY_SECRET"].encode(), exp.encode(),
+        want = hmac.new(env("SECRET").encode(), exp.encode(),
                         hashlib.sha256).hexdigest()
         return int(exp) > now() and hmac.compare_digest(sig, want)
     except Exception:
@@ -177,7 +183,7 @@ document.querySelectorAll('form[data-ajax]').forEach(f=>{
  f.addEventListener('submit',async e=>{e.preventDefault();
   const fd=new FormData(f);
   const r=await fetch(f.action,{method:'POST',body:new URLSearchParams(fd),
-    headers:{'x-ratify-ajax':'1'}});
+    headers:{'x-elicit-ajax':'1'}});
   if(r.ok){const d=await r.json();
     f.querySelectorAll('button').forEach(b=>b.classList.toggle('sel',
       b.value===fd.get('choice')||b.value===String(fd.get('rating'))));
@@ -186,37 +192,39 @@ document.querySelectorAll('form[data-ajax]').forEach(f=>{
     const st=f.querySelector('.saved');if(st)st.textContent='saved ✓';
   }else{f.submit()}})});
 const t=document.getElementById('theme'),p=document.getElementById('palette');
-function apply(){document.body.dataset.theme=localStorage.ratifyTheme||'dark';
- document.body.dataset.palette=localStorage.ratifyPalette||'default';
+function apply(){document.body.dataset.theme=localStorage.elicitTheme||localStorage.ratifyTheme||'dark';
+ document.body.dataset.palette=localStorage.elicitPalette||localStorage.ratifyPalette||'default';
  if(t)t.value=document.body.dataset.theme;if(p)p.value=document.body.dataset.palette}
-if(t)t.onchange=()=>{localStorage.ratifyTheme=t.value;apply()};
-if(p)p.onchange=()=>{localStorage.ratifyPalette=p.value;apply()};
+if(t)t.onchange=()=>{localStorage.elicitTheme=t.value;apply()};
+if(p)p.onchange=()=>{localStorage.elicitPalette=p.value;apply()};
 apply();
 """
 
 
 def page(title, body):
+    pill = "" if CFG.get("channel") == "prod" else \
+        '<div class="pill">under development</div>'
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)}</title>
-<meta name="description" content="ratify: oz feedback sessions — tap verdicts, they save live.">
+<meta name="description" content="elicit: structured questions for oz — tap answers, they save live.">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://ratify.dev.casuconsulto.click/">
-<meta property="og:site_name" content="ratify">
-<meta property="og:title" content="ratify">
-<meta property="og:description" content="oz feedback sessions: tap verdicts, they save live, agent checks results.">
-<meta property="og:image" content="https://ratify.dev.casuconsulto.click/assets/og.png">
+<meta property="og:url" content="https://elicit.casuconsulto.click/">
+<meta property="og:site_name" content="elicit">
+<meta property="og:title" content="elicit">
+<meta property="og:description" content="structured elicitation: oz taps answers, they save live, agent checks results.">
+<meta property="og:image" content="https://elicit.casuconsulto.click/assets/og.png">
 <meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="two stacked cards with a check and an x, tap targets">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/assets/favicon.svg">
 <link rel="manifest" href="/assets/manifest.webmanifest">
 <style>{CSS}</style></head><body>
-<header><a href="/">ratify</a>
+<header><a href="/">elicit</a>
 <label>theme <select id="theme"><option>dark</option><option>light</option></select></label>
 <label>palette <select id="palette"><option>default</option><option>glitch</option>
 <option>amber</option></select></label></header>
-{body}<div class="pill">under development</div>
+{body}{pill}
 <script>{JS}</script></body></html>"""
 
 
@@ -287,11 +295,11 @@ class Handler(BaseHTTPRequestHandler):
     def authed(self):
         auth = self.headers.get("authorization", "")
         if auth.startswith("Bearer ") and hmac.compare_digest(
-                auth[7:], os.environ.get("RATIFY_AGENT_TOKEN", "\0")):
+                auth[7:], env("AGENT_TOKEN") or "\0"):
             return "agent"
         for part in self.headers.get("cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == "ratify_session" and cookie_ok(v):
+            if k in ("elicit_session", "ratify_session") and cookie_ok(v):
                 return "oz"
         return None
 
@@ -303,8 +311,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/healthz":
-            return self.send_json(200, {"ok": True, "service": "ratify",
-                                        "channel": "dev",
+            return self.send_json(200, {"ok": True, "service": "elicit",
+                                        "channel": CFG.get("channel", "dev"),
                                         "auth_configured": auth_configured()})
         if path == "/.deploy-token" or path.startswith("/assets/"):
             fp = os.path.join(CFG["root"], path.lstrip("/"))
@@ -322,8 +330,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(401, {"error": "auth required"})
             return self.api_get(path)
         if not who:
-            return self.send_body(200, page("ratify — login", """
-<h1>ratify</h1><form method="post" action="/login">
+            return self.send_body(200, page("elicit — login", """
+<h1>elicit</h1><form method="post" action="/login">
 <label>passcode <input type="password" name="passcode"
 autocomplete="current-password"></label>
 <button type="submit">log in</button></form>"""))
@@ -338,12 +346,12 @@ autocomplete="current-password"></label>
                     f'<div>{esc(r["purpose"])}</div>'
                     f'<div class="muted">{esc(r["decision_rule"])}</div></div>'
                     for r in rows) or "<p>no sessions yet.</p>"
-                return self.send_body(200, page("ratify", f"<h1>sessions</h1>{cards}"))
+                return self.send_body(200, page("elicit", f"<h1>sessions</h1>{cards}"))
             m = re.match(r"^/s/([a-z0-9-]+)(/one)?$", path)
             if m:
                 sess = get_session(c, m.group(1))
                 if not sess:
-                    return self.send_body(404, page("ratify", "<p>no such session.</p>"))
+                    return self.send_body(404, page("elicit", "<p>no such session.</p>"))
                 prog = sess["progress"]
                 head = (f'<div id="bar">answered {prog["answered"]} / {prog["total"]}'
                         f' · {esc(sess["status"])}</div>'
@@ -359,7 +367,7 @@ autocomplete="current-password"></label>
                 done = (f'<form method="post" action="/s/{esc(sess["id"])}/done">'
                         '<button type="submit">i\'m done — tell tacitus</button></form>')
                 return self.send_body(200, page(sess["title"], head + body + done))
-        return self.send_body(404, page("ratify", "<p>not found.</p>"))
+        return self.send_body(404, page("elicit", "<p>not found.</p>"))
 
     def api_get(self, path):
         with db() as c:
@@ -399,9 +407,9 @@ autocomplete="current-password"></label>
             given = hashlib.sha256((form.get("passcode", [""])[0]).encode()).hexdigest()
             if hmac.compare_digest(given, os.environ["CASU_UI_PASSCODE_HASH"]):
                 return self.redirect("/", {"set-cookie":
-                    f"ratify_session={session_cookie()}; Path=/; HttpOnly; "
+                    f"elicit_session={session_cookie()}; Path=/; HttpOnly; "
                     "SameSite=Strict; Secure; Max-Age=2592000"})
-            return self.send_body(401, page("ratify", "<p>wrong passcode.</p>"))
+            return self.send_body(401, page("elicit", "<p>wrong passcode.</p>"))
         who = self.authed()
         if not who:
             return self.send_json(401, {"error": "auth required"})
@@ -442,7 +450,7 @@ autocomplete="current-password"></label>
                         value["rating"] = int(form["rating"][0])
                     save_response(c, sid, form["item_id"][0], value,
                                   form.get("note", [""])[0])
-                    if self.headers.get("x-ratify-ajax"):
+                    if self.headers.get("x-elicit-ajax") or self.headers.get("x-ratify-ajax"):
                         sess = get_session(c, sid)
                         return self.send_json(200, {"ok": True,
                                                     "progress": sess["progress"]})
@@ -456,12 +464,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=".")
     ap.add_argument("--port", type=int, default=8127)
-    ap.add_argument("--db", default=os.environ.get("RATIFY_DB", "ratify.db"))
+    ap.add_argument("--db", default=env("DB") or "elicit.db")
+    ap.add_argument("--channel", default=env("CHANNEL") or "dev")
     ap.add_argument("--env", default=None)
     args = ap.parse_args()
     load_env(args.env or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
     CFG["root"] = os.path.abspath(args.root)
     CFG["db"] = args.db
+    CFG["channel"] = args.channel
     init_db()
     ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
 

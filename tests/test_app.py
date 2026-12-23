@@ -11,8 +11,8 @@ from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
 os.environ["CASU_UI_PASSCODE_HASH"] = hashlib.sha256(b"test-pass").hexdigest()
-os.environ["RATIFY_SECRET"] = "test-secret"
-os.environ["RATIFY_AGENT_TOKEN"] = "test-agent-token"
+os.environ["ELICIT_SECRET"] = "test-secret"
+os.environ["ELICIT_AGENT_TOKEN"] = "test-agent-token"
 import app  # noqa: E402
 
 
@@ -21,12 +21,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class RatifyTest(unittest.TestCase):
+class ElicitTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         app.CFG["db"] = os.path.join(cls.tmp, "t.db")
         app.CFG["root"] = cls.tmp
+        app.CFG["channel"] = "prod"
         app.init_db()
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.port = cls.srv.server_address[1]
@@ -101,7 +102,19 @@ class RatifyTest(unittest.TestCase):
         self.assertEqual(res["status"], "done")
         self.assertEqual(res["progress"], {"answered": 2, "total": 4})
         self.assertEqual(res["verdicts"][0]["value"], {"choice": "b"})
-        self.assertEqual(self.req("GET", "/healthz")[0], 200)
+        code, body, _ = self.req("GET", "/healthz")
+        self.assertEqual(code, 200)
+        health = json.loads(body)
+        self.assertEqual(health["service"], "elicit")
+        self.assertEqual(health["channel"], "prod")
+        # prod login page: canonical og, passcode gate, no dev pill
+        code, body, _ = self.req("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn("elicit", body)
+        self.assertIn("passcode", body)
+        self.assertIn("https://elicit.casuconsulto.click/assets/og.png", body)
+        self.assertNotIn("under development", body)
+        self.assertNotIn("ratify.dev", body)
 
 
 if __name__ == "__main__":

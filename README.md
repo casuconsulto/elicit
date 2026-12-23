@@ -1,24 +1,30 @@
-# ratify
+# elicit
 
-one place for oz feedback. an agent creates a session of items (pairs to
-choose between, verdicts, ratings, notes, images); oz taps answers in a
-mobile ui; every answer saves live to the box. oz says "done", the agent
-reads results from the api. no export-by-hand, no one-off judge pages.
+structured elicitation: one place to ask oz things and get answers back.
+an agent creates a session of items (pairs to choose between, verdicts,
+ratings, notes, images); oz taps answers in a mobile ui; every answer
+saves live to the box. oz says "done", the agent reads results from the
+api. no export-by-hand, no one-off judge pages. ratification — oz
+approving or rejecting a proposal — is one session type among several.
 
-live (dev): https://ratify.dev.casuconsulto.click/ — log in with the casu
-passcode, pick a session, tap. list view or one-by-one. "i'm done" button
-at the bottom when finished. answers save as you tap; stopping halfway is
-fine, progress is kept.
+live: https://elicit.casuconsulto.click/ — log in with the casu
+passcode, pick a session, tap. list view or one-by-one. "i'm done"
+button at the bottom when finished. answers save as you tap; stopping
+halfway is fine, progress is kept. dev instance (same code, separate
+data): https://elicit.dev.casuconsulto.click/.
 
 ## for agents
 
-create a session (token in `~/.config/ratify/agent-token`, never printed):
+create a session (token in `~/.config/elicit/agent-token`, never printed):
 
 ```sh
-python3 tools/ratify.py create session.json   # prints the session url
-python3 tools/ratify.py results <session-id>  # after oz says done
-python3 tools/ratify.py list
+python3 tools/elicit.py create session.json   # prints the session url
+python3 tools/elicit.py results <session-id>  # after oz says done
+python3 tools/elicit.py list
 ```
+
+`ELICIT_URL` overrides the base (default canonical; point it at the dev
+host for test sessions so they never mix with real ones).
 
 session json:
 
@@ -40,6 +46,8 @@ api: `POST /api/sessions`, `GET /api/sessions`,
 `GET /api/sessions/<id>`, `GET /api/sessions/<id>/results`,
 `POST /api/sessions/<id>/responses`, `POST /api/sessions/<id>/done|close|reopen`.
 bearer agent token, or oz session cookie. full spec: `docs/spec.md`.
+agents can also reach it through casu-mcp (`elicit_*` tools at
+mcp.casuconsulto.click/elicit), which holds the token server-side.
 
 ## run / deploy
 
@@ -47,12 +55,15 @@ stdlib python3, sqlite (wal) beside the service, outside the deploy dist
 so redeploys never wipe answers.
 
 ```sh
-python3 server/app.py --root . --port 8127 --db /tmp/ratify.db
+python3 server/app.py --root . --port 8127 --db /tmp/elicit.db
 python3 -m unittest discover tests
 ```
 
-deploys go through the casu driver (`ratify` registry entry, dev channel).
-prod flip is oz's call.
+deploys go through the casu driver (`elicit` registry entry): dev
+channel for the dev instance, service channel for canonical. renamed
+from ratify 2026-12-22 (oz: "call it elicit"); the old ratify.dev host
+redirects to canonical, and `RATIFY_*` env names still read as fallbacks
+while consumers finish renaming.
 
 ## jargon
 
