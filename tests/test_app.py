@@ -1,0 +1,108 @@
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+import urllib.error
+from http.server import ThreadingHTTPServer
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
+os.environ["CASU_UI_PASSCODE_HASH"] = hashlib.sha256(b"test-pass").hexdigest()
+os.environ["RATIFY_SECRET"] = "test-secret"
+os.environ["RATIFY_AGENT_TOKEN"] = "test-agent-token"
+import app  # noqa: E402
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+class RatifyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        app.CFG["db"] = os.path.join(cls.tmp, "t.db")
+        app.CFG["root"] = cls.tmp
+        app.init_db()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    def req(self, method, path, body=None, token=None, cookie=None, form=None):
+        data = None
+        headers = {}
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["content-type"] = "application/json"
+        if form is not None:
+            data = form.encode()
+            headers["content-type"] = "application/x-www-form-urlencoded"
+        if token:
+            headers["authorization"] = f"Bearer {token}"
+        if cookie:
+            headers["cookie"] = cookie
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}",
+                                   data=data, method=method, headers=headers)
+        opener = urllib.request.build_opener(NoRedirect)
+        try:
+            with opener.open(r) as resp:
+                return resp.status, resp.read().decode(), resp.headers
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode(), e.headers
+
+    def test_roundtrip(self):
+        # unauth api refused
+        self.assertEqual(self.req("GET", "/api/sessions")[0], 401)
+        # create session (agent)
+        code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token", body={
+            "id": "t1", "title": "test session", "purpose": "p",
+            "created_by": "tacitus", "decision_rule": "majority",
+            "items": [
+                {"kind": "pairwise", "payload": {"prompt": "which?", "a": "aaa", "b": "bbb"}},
+                {"kind": "verdict", "payload": {"prompt": "right?", "subject": "thing"}},
+                {"kind": "rating", "payload": {"prompt": "how good", "min": 1, "max": 5}},
+                {"kind": "image-verdict", "payload": {"prompt": "label ok?",
+                 "image_url": "https://example.invalid/x.png"}},
+            ]})
+        self.assertEqual(code, 201, body)
+        # duplicate refused, bad kind refused
+        self.assertEqual(self.req("POST", "/api/sessions", token="test-agent-token",
+                                  body={"id": "t1", "title": "x", "items": [
+                                      {"kind": "note", "payload": {}}]})[0], 400)
+        self.assertEqual(self.req("POST", "/api/sessions", token="test-agent-token",
+                                  body={"id": "t2", "title": "x", "items": [
+                                      {"kind": "nope", "payload": {}}]})[0], 400)
+        # oz login + static-first ui contains items without js
+        code, _, headers = self.req("POST", "/login", form="passcode=test-pass")
+        cookie = headers["set-cookie"].split(";")[0]
+        code, body, _ = self.req("GET", "/s/t1", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("aaa", body)
+        self.assertIn("prefer a", body)
+        # form response (no js path) + api response
+        self.req("POST", "/s/t1/respond", cookie=cookie,
+                 form="item_id=t1-1&choice=a&note=clear")
+        code, body, _ = self.req("POST", "/api/sessions/t1/responses",
+                                 token="test-agent-token",
+                                 body={"item_id": "t1-2", "value": {"choice": "wrong"}})
+        self.assertEqual(code, 200, body)
+        # re-answer replaces
+        self.req("POST", "/api/sessions/t1/responses", token="test-agent-token",
+                 body={"item_id": "t1-1", "value": {"choice": "b"}})
+        # done + results
+        self.req("POST", "/api/sessions/t1/done", token="test-agent-token", body={})
+        code, body, _ = self.req("GET", "/api/sessions/t1/results",
+                                 token="test-agent-token")
+        res = json.loads(body)
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(res["progress"], {"answered": 2, "total": 4})
+        self.assertEqual(res["verdicts"][0]["value"], {"choice": "b"})
+        self.assertEqual(self.req("GET", "/healthz")[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

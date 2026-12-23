@@ -1,0 +1,78 @@
+# ratify — general oz feedback / ratification system
+
+provenance: oz, 2026-12-22 21:46 cst: "we build a lot of things like this
+where you want to get reinforcement from me to figure out which way to do a
+thing or you're trying to get feedback... formalize the system for doing
+this with any general data, use the EC2 box, have an API for doing this work
+and submit live results to it, then i can just tell you okay i'm done and
+you can check it."
+
+replaces the recurring one-off surfaces (markus a/b judge, ratify.html,
+groups.html, hn calibration, corrections) that each reinvented verdict
+capture, broke in the ios file viewer when js-rendered (static-first
+lesson, same night), and ended in export-json-by-hand.
+
+## shape
+
+an agent creates a **session** of items over the api. oz opens the session
+in the ui, taps verdicts; every response saves live to sqlite on the box.
+oz says "done" in chat; the agent GETs results. no files change hands.
+
+## data model
+
+- session: id (slug), title, purpose, created_by, decision_rule
+  (free text, e.g. "8+/12 one side = flip signal"), status
+  open|done|closed, created_at, updated_at.
+- item: id, session_id, position, kind, payload (json, general data).
+  kinds: pairwise {prompt, a, b, a_label?, b_label?},
+  verdict {prompt, subject?, options[] default right/wrong/other},
+  choice {prompt, options[]}, rating {prompt, min, max},
+  note {prompt}, image-verdict {prompt, image_url, options[]}.
+  payload is opaque beyond the fields the renderer reads; unknown fields
+  round-trip. sealed data (a/b mappings, model names) never enters the
+  service — it stays with the creating agent.
+- response: item_id (unique — re-answering replaces), value (json:
+  {choice} | {rating} | {note} combos), note, created_at, updated_at.
+  partial saves are the norm; progress = answered/total.
+
+## api (bearer agent token, or oz session cookie)
+
+- POST /api/sessions {id?, title, purpose, created_by, decision_rule,
+  items:[{kind, payload}]} -> 201 session
+- GET /api/sessions -> list with progress
+- GET /api/sessions/<id> -> session + items + responses
+- GET /api/sessions/<id>/results -> compact verdicts + counts by value
+- POST /api/sessions/<id>/responses {item_id, value, note?}
+- POST /api/sessions/<id>/done | /close | /reopen
+- GET /healthz (unauth, minimal)
+
+## ui (oz, passcode session)
+
+server-rendered, static-first: every page works with zero javascript
+(plain forms); js only enhances (in-place save, progress). lowercase,
+mobile-first, sticky progress, large tap targets, labels never color-only.
+session list -> list view (all items) or one-by-one (next unanswered).
+"i'm done" button sets status done. theme/palette selector (hub rule).
+
+## auth
+
+- oz ui writes: passcode (shared casu passcode hash) -> hmac session
+  cookie. passkey enrollment is a later slice (per-host rp rule,
+  kb/auth.md); passcode is the bootstrap/fallback meanwhile.
+- agent api: bearer token from ~/.config/ratify/agent-token, assembled
+  into the box .env by the driver (env_files), never in git/chat/logs.
+- fails closed: unconfigured auth = 503, never a placeholder secret.
+
+## storage / deploy
+
+per-service sqlite, typed tables, wal, one db on the box outside the
+deploy dist so redeploys never wipe responses. dev channel via driver
+(ratify.dev.casuconsulto.click), token observed live. prod flip is oz's
+call. static fallback: session export json via results endpoint.
+
+## migration path
+
+- markus a/b: 12 pairwise items, a/b labels only, mapping sealed outside.
+- ratify/groups: image-verdict items reference images by url only;
+  collection derivatives stay unpublished until oz's hosting call —
+  until then those sessions wait or run against a local instance.
