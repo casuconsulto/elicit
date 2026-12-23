@@ -181,5 +181,59 @@ class ElicitTest(unittest.TestCase):
                           {"choice": "split"}])
 
 
+    def test_session_survives_cross_site_arrival_and_back(self):
+        # login cookie is Lax: Strict withheld it on cross-site
+        # top-level GETs (link tapped in another app), showing a
+        # passcode prompt despite a valid session (2026-12-23)
+        code, _, headers = self.req("POST", "/login",
+                                    form="passcode=test-pass&next=/s/t1")
+        self.assertEqual(code, 303)
+        self.assertEqual(headers["location"], "/s/t1")
+        set_cookie = headers["set-cookie"]
+        self.assertIn("SameSite=Lax", set_cookie)
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("Secure", set_cookie)
+        self.assertIn("Path=/", set_cookie)
+        cookie = set_cookie.split(";")[0]
+        # authed page reissues cookie (upgrades old Strict cookie)
+        code, body, headers = self.req("GET", "/s/t1", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("SameSite=Lax", headers["set-cookie"])
+        self.assertEqual(headers["cache-control"], "no-store")
+        # wrong passcode: form rerendered with next, cookie NOT cleared,
+        # existing session still valid afterwards
+        code, body, headers = self.req(
+            "POST", "/login", cookie=cookie,
+            form="passcode=nope&next=/s/t1")
+        self.assertEqual(code, 401)
+        self.assertIn("wrong passcode", body)
+        self.assertIn('name="next" value="/s/t1"', body)
+        self.assertIsNone(headers.get("set-cookie"))
+        code, body, _ = self.req("GET", "/s/t1", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("aaa", body)
+        # unauthed deep link: login carries next back to the session
+        code, body, _ = self.req("GET", "/s/t1")
+        self.assertEqual(code, 200)
+        self.assertIn('name="next" value="/s/t1"', body)
+        # open-redirect next refused
+        code, _, headers = self.req(
+            "POST", "/login", form="passcode=test-pass&next=//evil.example")
+        self.assertEqual(headers["location"], "/")
+        # image click is a lightbox, not a navigation away
+        code, body, _ = self.req("GET", "/s/t1", cookie=cookie)
+        self.assertIn('class="zoom"', body)
+        self.assertIn("zoom.classList.add('open')", body)
+        # bfcache-restored login page reloads instead of prompting
+        self.assertIn("e.persisted", body)
+        # media is cacheable; authed html is not
+        media = os.path.join(self.tmp, "media", "reaction-families", "aa")
+        os.makedirs(media, exist_ok=True)
+        open(os.path.join(media, "a.jpg"), "wb").write(b"fake-jpeg")
+        code, _, headers = self.req("GET", "/media/reaction-families/aa/a.jpg")
+        self.assertEqual(code, 200)
+        self.assertIn("immutable", headers["cache-control"])
+
+
 if __name__ == "__main__":
     unittest.main()

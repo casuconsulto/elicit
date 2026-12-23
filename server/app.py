@@ -45,6 +45,7 @@ def db():
     conn = sqlite3.connect(CFG["db"])
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -158,6 +159,21 @@ def cookie_ok(val):
         return False
 
 
+def cookie_header():
+    # Lax, not Strict: oz arrives by tapping links in other apps, and
+    # Strict withholds the cookie on cross-site top-level GETs, which
+    # showed a passcode prompt despite a valid session (2026-12-23).
+    # Lax still withholds on cross-site POSTs.
+    return (f"elicit_session={session_cookie()}; Path=/; HttpOnly; "
+            "SameSite=Lax; Secure; Max-Age=2592000")
+
+
+def safe_next(nxt):
+    if nxt and nxt.startswith("/") and not nxt.startswith("//"):
+        return nxt
+    return "/"
+
+
 # ---------- ui ----------
 CSS = """
 *{box-sizing:border-box}body{font-family:system-ui,sans-serif;margin:0 auto;
@@ -179,6 +195,9 @@ a{color:var(--acc)}img{max-width:100%;border-radius:8px}.muted{opacity:.75}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:8px 0}
 @media(min-width:600px){.grid{grid-template-columns:repeat(4,1fr)}}
 .grid img{width:100%;aspect-ratio:1;object-fit:cover;display:block}
+#zoom{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;
+align-items:center;justify-content:center;z-index:9;cursor:zoom-out}
+#zoom.open{display:flex}#zoom img{max-width:100vw;max-height:100vh;border-radius:0}
 .pill{position:fixed;right:10px;bottom:10px;background:var(--card);border:1px solid var(--line);
 border-radius:999px;padding:4px 12px;font-size:13px}
 """
@@ -211,6 +230,14 @@ function apply(){document.body.dataset.theme=localStorage.elicitTheme||localStor
 if(t)t.onchange=()=>{localStorage.elicitTheme=t.value;apply()};
 if(p)p.onchange=()=>{localStorage.elicitPalette=p.value;apply()};
 apply();
+const zoom=document.createElement('div');zoom.id='zoom';
+zoom.innerHTML='<img alt="">';document.body.appendChild(zoom);
+zoom.onclick=()=>zoom.classList.remove('open');
+document.addEventListener('keydown',e=>{if(e.key==='Escape')zoom.classList.remove('open')});
+document.querySelectorAll('a.zoom').forEach(a=>a.addEventListener('click',e=>{
+ e.preventDefault();zoom.querySelector('img').src=a.href;zoom.classList.add('open')}));
+addEventListener('pageshow',e=>{
+ if(e.persisted&&document.getElementById('login'))location.reload()});
 """
 
 
@@ -265,7 +292,7 @@ def item_html(sess, item):
         imgs = p.get("images") or ([p["image_url"]] if p.get("image_url") else [])
         if len(imgs) > 1:
             cells = "".join(
-                f'<a href="{esc(u)}"><img src="{esc(u)}" loading="lazy" '
+                f'<a class="zoom" href="{esc(u)}"><img src="{esc(u)}" loading="lazy" '
                 f'alt="{esc(p.get("alt", "sampled member"))} {n + 1} of {len(imgs)}"></a>'
                 for n, u in enumerate(imgs))
             out.append(f'<div class="grid">{cells}</div>')
@@ -299,21 +326,34 @@ def item_html(sess, item):
     return "".join(out)
 
 
+def login_page(nxt="/", error=""):
+    err = f"<p><b>{esc(error)}</b></p>" if error else ""
+    return page("elicit — login", f"""
+<h1>elicit</h1>{err}<form id="login" method="post" action="/login">
+<input type="hidden" name="next" value="{esc(safe_next(nxt))}">
+<label>passcode <input type="password" name="passcode"
+autocomplete="current-password"></label>
+<button type="submit">log in</button></form>""")
+
+
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def log_message(self, *a):
         pass
 
     # helpers
-    def send_body(self, code, body, ctype="text/html; charset=utf-8", extra=None):
+    def send_body(self, code, body, ctype="text/html; charset=utf-8",
+                  extra=None, cache="no-store"):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("content-type", ctype)
         self.send_header("content-length", str(len(b)))
-        self.send_header("cache-control", "no-store")
+        self.send_header("cache-control", cache)
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(b)
+        if not getattr(self, "head_only", False):
+            self.wfile.write(b)
 
     def send_json(self, code, obj, extra=None):
         self.send_body(code, json.dumps(obj), "application/json", extra)
@@ -338,6 +378,24 @@ class Handler(BaseHTTPRequestHandler):
 
     # routes
     def do_GET(self):
+        return self._guard(self._get)
+
+    def do_HEAD(self):
+        self.head_only = True
+        return self._guard(self._get)
+
+    def _guard(self, fn):
+        try:
+            return fn()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            try:
+                return self.send_json(500, {"error": "internal"})
+            except Exception:
+                pass
+
+    def _get(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/healthz":
             return self.send_json(200, {"ok": True, "service": "elicit",
@@ -349,7 +407,8 @@ class Handler(BaseHTTPRequestHandler):
                 ctype = {"png": "image/png", "svg": "image/svg+xml",
                          "webmanifest": "application/manifest+json"}.get(
                              fp.rsplit(".", 1)[-1], "text/plain")
-                return self.send_body(200, open(fp, "rb").read(), ctype)
+                cache = "no-store" if path == "/.deploy-token" else "public, max-age=3600"
+                return self.send_body(200, open(fp, "rb").read(), ctype, cache=cache)
             return self.send_json(404, {"error": "not found"})
         if path.startswith("/media/"):
             base = os.path.abspath(env("MEDIA_DIR") or os.path.join(
@@ -359,7 +418,10 @@ class Handler(BaseHTTPRequestHandler):
                      "png": "image/png", "webp": "image/webp",
                      "gif": "image/gif"}.get(fp.rsplit(".", 1)[-1].lower())
             if ctype and fp.startswith(base + os.sep) and os.path.isfile(fp):
-                return self.send_body(200, open(fp, "rb").read(), ctype)
+                # thumbs are content-addressed; caching them keeps the
+                # browser from re-requesting hundreds per page load
+                return self.send_body(200, open(fp, "rb").read(), ctype,
+                                      cache="public, max-age=604800, immutable")
             return self.send_json(404, {"error": "not found"})
         if not auth_configured():
             return self.send_json(503, {"error": "auth unconfigured"})
@@ -369,11 +431,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(401, {"error": "auth required"})
             return self.api_get(path)
         if not who:
-            return self.send_body(200, page("elicit — login", """
-<h1>elicit</h1><form method="post" action="/login">
-<label>passcode <input type="password" name="passcode"
-autocomplete="current-password"></label>
-<button type="submit">log in</button></form>"""))
+            return self.send_body(200, login_page(path))
         with db() as c:
             if path == "/":
                 rows = c.execute("SELECT * FROM sessions ORDER BY updated_at DESC").fetchall()
@@ -385,7 +443,8 @@ autocomplete="current-password"></label>
                     f'<div>{esc(r["purpose"])}</div>'
                     f'<div class="muted">{esc(r["decision_rule"])}</div></div>'
                     for r in rows) or "<p>no sessions yet.</p>"
-                return self.send_body(200, page("elicit", f"<h1>sessions</h1>{cards}"))
+                return self.send_body(200, page("elicit", f"<h1>sessions</h1>{cards}"),
+                                      extra={"set-cookie": cookie_header()})
             m = re.match(r"^/s/([a-z0-9-]+)(/one)?$", path)
             if m:
                 sess = get_session(c, m.group(1))
@@ -405,7 +464,8 @@ autocomplete="current-password"></label>
                     body = "".join(item_html(sess, i) for i in sess["items"])
                 done = (f'<form method="post" action="/s/{esc(sess["id"])}/done">'
                         '<button type="submit">i\'m done — tell tacitus</button></form>')
-                return self.send_body(200, page(sess["title"], head + body + done))
+                return self.send_body(200, page(sess["title"], head + body + done),
+                                      extra={"set-cookie": cookie_header()})
         return self.send_body(404, page("elicit", "<p>not found.</p>"))
 
     def api_get(self, path):
@@ -437,18 +497,22 @@ autocomplete="current-password"></label>
         return self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        return self._guard(self._post)
+
+    def _post(self):
         path = urllib.parse.urlparse(self.path).path
         raw = self.read_body()
         if not auth_configured():
             return self.send_json(503, {"error": "auth unconfigured"})
         if path == "/login":
             form = urllib.parse.parse_qs(raw.decode())
+            nxt = safe_next(form.get("next", ["/"])[0])
             given = hashlib.sha256((form.get("passcode", [""])[0]).encode()).hexdigest()
             if hmac.compare_digest(given, os.environ["CASU_UI_PASSCODE_HASH"]):
-                return self.redirect("/", {"set-cookie":
-                    f"elicit_session={session_cookie()}; Path=/; HttpOnly; "
-                    "SameSite=Strict; Secure; Max-Age=2592000"})
-            return self.send_body(401, page("elicit", "<p>wrong passcode.</p>"))
+                return self.redirect(nxt, {"set-cookie": cookie_header()})
+            # no set-cookie here: a wrong passcode must not clear a
+            # valid existing session
+            return self.send_body(401, login_page(nxt, "wrong passcode."))
         who = self.authed()
         if not who:
             return self.send_json(401, {"error": "auth required"})
@@ -517,7 +581,14 @@ def main():
     CFG["db"] = args.db
     CFG["channel"] = args.channel
     init_db()
-    ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 128  # default 5 drops image bursts -> 502s
+
+        def handle_error(self, request, client_address):
+            pass  # client aborts on back-nav are not server errors
+
+    Server(("127.0.0.1", args.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":
