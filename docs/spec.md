@@ -88,3 +88,9 @@ the rename). static fallback: session export json via results endpoint.
   "dude it's a bunch of memes", no separate gate. first pool+sampler
   session: tools/groups_session.py materializes groups-families-1
   (96 largest families, stratified by kind) from families.json.
+  refresh mode (`--prior <session-export.json> --session-id ID`)
+  carries the prior session's unanswered items (rebuilt from the
+  current pool, verbatim if the family left it) plus a new stratified
+  tranche excluding every prior family — answered verdicts are never
+  re-asked, and no answer is ever filled in agent-side.
+  groups-families-2 (107 = 11 carried + 96 fresh) is the first.
