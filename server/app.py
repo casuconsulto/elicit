@@ -33,6 +33,7 @@ def env(name):
 
 
 def load_env(path):
+    """load KEY=VALUE lines from path into os.environ without overriding set vars."""
     if path and os.path.isfile(path):
         for line in open(path):
             line = line.strip()
@@ -42,6 +43,7 @@ def load_env(path):
 
 
 def db():
+    """open a sqlite connection to CFG['db']: row factory, WAL, busy timeout, foreign keys on."""
     conn = sqlite3.connect(CFG["db"])
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -51,6 +53,7 @@ def db():
 
 
 def init_db():
+    """create the sessions/items/responses tables if absent."""
     os.makedirs(os.path.dirname(os.path.abspath(CFG["db"])), exist_ok=True)
     with db() as c:
         c.executescript("""
@@ -70,10 +73,12 @@ def init_db():
 
 
 def now():
+    """current unix time in whole seconds."""
     return int(time.time())
 
 
 def session_dict(c, row):
+    """session row as dict plus answered/total progress counts."""
     total = c.execute("SELECT COUNT(*) FROM items WHERE session_id=?",
                       (row["id"],)).fetchone()[0]
     answered = c.execute("SELECT COUNT(*) FROM responses WHERE session_id=?",
@@ -84,6 +89,7 @@ def session_dict(c, row):
 
 
 def create_session(c, body):
+    """validate and insert a session and its items; return the session id. raises ValueError on bad id/title/items or duplicate id."""
     sid = body.get("id") or ("s-" + secrets.token_hex(4))
     if not SLUG.match(sid):
         raise ValueError("bad session id")
@@ -109,6 +115,7 @@ def create_session(c, body):
 
 
 def get_session(c, sid):
+    """full session dict with items in position order and each item's response (or None); None if no such session."""
     row = c.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     if not row:
         return None
@@ -126,6 +133,7 @@ def get_session(c, sid):
 
 
 def save_response(c, sid, item_id, value, note=""):
+    """upsert one item's response value+note and touch the session's updated_at. raises ValueError if the item is not in the session."""
     if not c.execute("SELECT 1 FROM items WHERE id=? AND session_id=?",
                      (item_id, sid)).fetchone():
         raise ValueError("no such item")
@@ -138,11 +146,13 @@ def save_response(c, sid, item_id, value, note=""):
 
 # ---------- auth ----------
 def auth_configured():
+    """true when passcode hash, session secret, and agent token are all set."""
     return bool(os.environ.get("CASU_UI_PASSCODE_HASH")
                 and env("SECRET") and env("AGENT_TOKEN"))
 
 
 def session_cookie():
+    """signed session cookie value: expiry unix time + hmac-sha256 of it, 30-day life."""
     exp = str(now() + 30 * 86400)
     sig = hmac.new(env("SECRET").encode(), exp.encode(),
                    hashlib.sha256).hexdigest()
@@ -150,6 +160,7 @@ def session_cookie():
 
 
 def cookie_ok(val):
+    """true when val is an unexpired session_cookie() value with a valid signature."""
     try:
         exp, sig = val.split(".", 1)
         want = hmac.new(env("SECRET").encode(), exp.encode(),
@@ -160,6 +171,7 @@ def cookie_ok(val):
 
 
 def cookie_header():
+    """Set-Cookie header value for a fresh session cookie (HttpOnly, SameSite=Lax, Secure)."""
     # Lax, not Strict: oz arrives by tapping links in other apps, and
     # Strict withholds the cookie on cross-site top-level GETs, which
     # showed a passcode prompt despite a valid session (2026-12-23).
@@ -169,6 +181,7 @@ def cookie_header():
 
 
 def safe_next(nxt):
+    """post-login redirect target: local absolute paths only, else '/'."""
     if nxt and nxt.startswith("/") and not nxt.startswith("//"):
         return nxt
     return "/"
@@ -242,6 +255,7 @@ addEventListener('pageshow',e=>{
 
 
 def page(title, body):
+    """wrap body html in the page shell (head metadata, theme/palette pickers, inline css/js)."""
     pill = "" if CFG.get("channel") == "prod" else \
         '<div class="pill">under development</div>'
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -269,10 +283,12 @@ def page(title, body):
 
 
 def esc(x):
+    """html-escape a value for interpolation into markup."""
     return html.escape(str(x))
 
 
 def choice_button(name, value, label, selected):
+    """one tap-target choice/rating button, marked selected (class, aria-pressed, check) when it is the saved value."""
     cls = "sel" if selected else ""
     pressed = "true" if selected else "false"
     mark = "✓ " if selected else ""
@@ -282,6 +298,7 @@ def choice_button(name, value, label, selected):
 
 
 def item_html(sess, item):
+    """render one item card: prompt, kind-specific subject/images, and its respond form with saved state."""
     p, resp = item["payload"], item["response"]
     cur = (resp or {}).get("value", {})
     out = [f'<div class="card" id="{esc(item["id"])}">',
@@ -327,6 +344,7 @@ def item_html(sess, item):
 
 
 def login_page(nxt="/", error=""):
+    """passcode login page; nxt is the post-login redirect, error shows above the form."""
     err = f"<p><b>{esc(error)}</b></p>" if error else ""
     return page("elicit — login", f"""
 <h1>elicit</h1>{err}<form id="login" method="post" action="/login">
@@ -337,6 +355,7 @@ autocomplete="current-password"></label>
 
 
 class Handler(BaseHTTPRequestHandler):
+    """http handler: healthz/assets/media, passcode login, session ui, and the agent api. see module docstring."""
     protocol_version = "HTTP/1.1"
     def log_message(self, *a):
         pass
@@ -569,6 +588,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    """parse args, load env file, init db, serve on 127.0.0.1:--port forever."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=".")
     ap.add_argument("--port", type=int, default=8127)
