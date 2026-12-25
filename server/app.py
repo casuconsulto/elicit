@@ -22,9 +22,27 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KINDS = {"pairwise", "verdict", "choice", "rating", "note", "image-verdict",
-         "audio-pair"}
-AUDIO_PAIR_CHOICES = ("a", "b", "neither", "both")
+         "tuple"}
+TUPLE_TYPES = {"audio", "image", "text"}
+MEMBER_LABEL = re.compile(r"^[a-z0-9][a-z0-9-]{0,15}$")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def member_label(member, i):
+    """tuple member's label: payload label, else a/b/c/... by position."""
+    if isinstance(member, dict) and member.get("label"):
+        return member["label"]
+    label, n = "", i
+    while True:
+        label = chr(97 + n % 26) + label
+        n = n // 26 - 1
+        if n < 0:
+            return label
+
+
+def tuple_labels(payload):
+    """ordered member labels for a tuple payload."""
+    return [member_label(m, i) for i, m in enumerate(payload.get("members") or [])]
 
 CFG = {}
 
@@ -101,13 +119,26 @@ def create_session(c, body):
     for it in items:
         if it.get("kind") not in KINDS or not isinstance(it.get("payload"), dict):
             raise ValueError(f"bad item kind/payload: {it.get('kind')}")
-        if it["kind"] == "audio-pair":
+        if it["kind"] == "tuple":
             p = it["payload"]
-            for field in ("a_audio", "b_audio"):
-                if not isinstance(p.get(field), str) or not p[field].strip():
-                    raise ValueError(f"audio-pair needs {field}")
+            if p.get("type") not in TUPLE_TYPES:
+                raise ValueError(f"tuple type must be one of {sorted(TUPLE_TYPES)}")
+            members = p.get("members")
+            if not isinstance(members, list) or len(members) < 2:
+                raise ValueError("tuple needs at least 2 members")
             if p.get("prompt") is not None and not isinstance(p["prompt"], str):
-                raise ValueError("audio-pair prompt must be text")
+                raise ValueError("tuple prompt must be text")
+            if "track_listen" in p and not isinstance(p["track_listen"], bool):
+                raise ValueError("tuple track_listen must be true or false")
+            labels = tuple_labels(p)
+            if len(set(labels)) != len(labels):
+                raise ValueError("tuple member labels must be unique")
+            for m, label in zip(members, labels):
+                if not isinstance(m, dict) or not MEMBER_LABEL.match(label):
+                    raise ValueError("bad tuple member/label")
+                field = "text" if p["type"] == "text" else "src"
+                if not isinstance(m.get(field), str) or not m[field].strip():
+                    raise ValueError(f"tuple {p['type']} member needs {field}")
     if c.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
         raise ValueError("session exists")
     c.execute("INSERT INTO sessions VALUES (?,?,?,?,?,'open',?,?)",
@@ -151,15 +182,15 @@ def _clamp_num(x, hi):
     return round(min(max(x, 0.0), hi), 3)
 
 
-def sanitize_listen(raw):
-    """listen dict {a|b: {played_s, plays, max_pos_s}} with every field clamped; junk becomes zeros."""
+def sanitize_listen(raw, labels):
+    """listen dict {label: {played_s, plays, max_pos_s}} for labels, every field clamped; junk becomes zeros."""
     raw = raw if isinstance(raw, dict) else {}
     out = {}
-    for side in ("a", "b"):
-        s = raw.get(side) if isinstance(raw.get(side), dict) else {}
-        out[side] = {"played_s": _clamp_num(s.get("played_s"), 86400),
-                     "plays": int(_clamp_num(s.get("plays"), 10000)),
-                     "max_pos_s": _clamp_num(s.get("max_pos_s"), 86400)}
+    for label in labels:
+        s = raw.get(label) if isinstance(raw.get(label), dict) else {}
+        out[label] = {"played_s": _clamp_num(s.get("played_s"), 86400),
+                      "plays": int(_clamp_num(s.get("plays"), 10000)),
+                      "max_pos_s": _clamp_num(s.get("max_pos_s"), 86400)}
     return out
 
 
@@ -184,30 +215,41 @@ def parse_range(header, size):
     return (start, min(end, size - 1))
 
 
-def merge_listen(prior, new):
-    """per-side per-field max of two sanitized listen dicts, so re-answering never loses listen data."""
-    return {side: {k: max(prior[side][k], new[side][k])
-                   for k in ("played_s", "plays", "max_pos_s")}
-            for side in ("a", "b")}
+def merge_listen(prior, new, labels):
+    """per-label per-field max of two sanitized listen dicts, so re-answering never loses listen data."""
+    return {label: {k: max(prior[label][k], new[label][k])
+                    for k in ("played_s", "plays", "max_pos_s")}
+            for label in labels}
 
 
 def save_response(c, sid, item_id, value, note=""):
-    """upsert one item's response value+note and touch the session's updated_at. raises ValueError if the item is not in the session, or an audio-pair choice is outside a/b/neither/both. audio-pair listen data is sanitized and merged (max) with any prior answer's, so re-tapping a choice without replaying keeps the totals."""
-    row = c.execute("SELECT kind FROM items WHERE id=? AND session_id=?",
+    """upsert one item's response value+note and touch the session's updated_at. raises ValueError if the item is not in the session, or a tuple selected list names a non-member. tuple answers are subset selection ({selected: [labels]}, empty = neither, a real answer); audio tuple listen data is sanitized and merged (max) with any prior answer's, so re-answering without replaying keeps the totals."""
+    row = c.execute("SELECT kind, payload FROM items WHERE id=? AND session_id=?",
                     (item_id, sid)).fetchone()
     if not row:
         raise ValueError("no such item")
     if not isinstance(value, dict):
         raise ValueError("value must be an object")
-    if row["kind"] == "audio-pair":
-        if value.get("choice") not in AUDIO_PAIR_CHOICES:
-            raise ValueError("audio-pair choice must be a, b, neither, or both")
-        prior = c.execute("SELECT value FROM responses WHERE item_id=?",
-                          (item_id,)).fetchone()
-        prior_listen = sanitize_listen(
-            json.loads(prior["value"]).get("listen") if prior else None)
-        value = {**value, "listen": merge_listen(
-            prior_listen, sanitize_listen(value.get("listen")))}
+    if row["kind"] == "tuple":
+        payload = json.loads(row["payload"])
+        labels = tuple_labels(payload)
+        selected = value.get("selected")
+        if (not isinstance(selected, list)
+                or any(s not in labels for s in selected)):
+            raise ValueError("tuple selected must be a list of member labels")
+        value = {**value,
+                 "selected": [label for label in labels if label in selected]}
+        if payload.get("type") == "audio" and payload.get("track_listen"):
+            prior = c.execute("SELECT value FROM responses WHERE item_id=?",
+                              (item_id,)).fetchone()
+            prior_listen = sanitize_listen(
+                json.loads(prior["value"]).get("listen") if prior else None,
+                labels)
+            value["listen"] = merge_listen(
+                prior_listen, sanitize_listen(value.get("listen"), labels),
+                labels)
+        else:
+            value.pop("listen", None)
     c.execute("""INSERT INTO responses VALUES (?,?,?,?,?,?)
                  ON CONFLICT(item_id) DO UPDATE SET value=excluded.value,
                    note=excluded.note, updated_at=excluded.updated_at""",
@@ -284,7 +326,11 @@ align-items:center;justify-content:center;z-index:9;cursor:zoom-out}
 #zoom.open{display:flex}#zoom img{max-width:100vw;max-height:100vh;border-radius:0}
 .pill{position:fixed;right:10px;bottom:10px;background:var(--card);border:1px solid var(--line);
 border-radius:999px;padding:4px 12px;font-size:13px}
-.audio-side{margin:10px 0}.audio-side .side-label{font-weight:800;font-size:20px}
+.member{border:1px solid var(--line);border-radius:10px;padding:10px;margin:10px 0}
+.member.sel{border:3px solid var(--fg);outline:3px solid var(--acc);outline-offset:2px}
+.member-toggle{display:flex;align-items:center;gap:12px;min-height:52px;cursor:pointer;
+font-weight:800;font-size:20px}
+.member-toggle input[type=checkbox]{width:30px;height:30px;flex:none;accent-color:var(--acc)}
 audio{width:100%;min-height:52px;display:block;margin:4px 0}
 """
 
@@ -294,7 +340,18 @@ function markSelected(f,btn){
   const on=b===btn;b.classList.toggle('sel',on);
   b.setAttribute('aria-pressed',on?'true':'false');
   const m=b.querySelector('.mark');if(m)m.textContent=on?'✓ ':'';});}
-// audio-pair listen tracking: accumulate actually-played seconds per
+// tuple subset selection: toggling a member saves live (empty
+// selection is a real answer); neither/all presets set every box.
+document.querySelectorAll('input[type=checkbox][name=selected]').forEach(cb=>{
+ cb.addEventListener('change',()=>{
+  cb.closest('.member').classList.toggle('sel',cb.checked);
+  const f=cb.form,save=f.querySelector('button[name=save]');
+  if(save)f.requestSubmit(save);});});
+document.querySelectorAll('audio[data-side]').forEach(a=>{
+ a.addEventListener('play',()=>{const card=a.closest('.card');
+  if(card)card.querySelectorAll('audio[data-side]').forEach(o=>{
+   if(o!==a&&!o.paused)o.pause()});});});
+// audio member listen tracking (opt-in per item, track_listen): accumulate actually-played seconds per
 // player. timeupdate deltas are capped by wall-clock elapsed, so a
 // seek forward cannot inflate played time; hidden fields are seeded
 // with any prior answer's totals, so totals carry across page loads.
@@ -307,7 +364,11 @@ function writeListen(a){
  const fd=listenFields(a.form,a.dataset.side);
  if(fd.played_s)fd.played_s.value=st.played.toFixed(3);
  if(fd.plays)fd.plays.value=st.plays;
- if(fd.max_pos_s)fd.max_pos_s.value=st.maxPos.toFixed(3);}
+ if(fd.max_pos_s)fd.max_pos_s.value=st.maxPos.toFixed(3);
+ const shown=a.closest('.member').querySelector(
+  '[data-listened-for="'+a.dataset.side+'"]');
+ if(shown){const s=Math.floor(st.played);
+  shown.textContent=Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}}
 function flushListen(a){
  const st=listenState.get(a);if(!st||!st.playing)return;
  const wall=(performance.now()-st.lastWall)/1000;
@@ -316,7 +377,7 @@ function flushListen(a){
  st.maxPos=Math.max(st.maxPos,a.currentTime);
  st.lastTime=a.currentTime;st.lastWall=performance.now();
  writeListen(a);}
-document.querySelectorAll('audio[data-side]').forEach(a=>{
+document.querySelectorAll('audio[data-track-listen]').forEach(a=>{
  const fd=a.form?listenFields(a.form,a.dataset.side):{};
  const num=el=>{const v=parseFloat(el&&el.value);return isFinite(v)&&v>0?v:0};
  listenState.set(a,{played:num(fd.played_s),plays:Math.round(num(fd.plays)),
@@ -339,11 +400,15 @@ document.querySelectorAll('audio[data-side]').forEach(a=>{
   flushListen(a);listenState.get(a).playing=false;writeListen(a);}));});
 document.querySelectorAll('form[data-ajax]').forEach(f=>{
  f.addEventListener('submit',async e=>{
-  f.querySelectorAll('audio[data-side]').forEach(flushListen);
+  f.querySelectorAll('audio[data-track-listen]').forEach(flushListen);
   if(f.dataset.native)return;
   e.preventDefault();
   const btn=e.submitter;
   if(btn&&(btn.name==='choice'||btn.name==='rating'))markSelected(f,btn);
+  if(btn&&btn.name==='preset'){
+   f.querySelectorAll('input[type=checkbox][name=selected]').forEach(cb=>{
+    cb.checked=btn.value==='all';
+    cb.closest('.member').classList.toggle('sel',cb.checked);});}
   const fd=new FormData(f);
   if(btn&&btn.name&&fd.get(btn.name)!==btn.value)fd.set(btn.name,btn.value);
   const r=await fetch(f.action,{method:'POST',body:new URLSearchParams(fd),
@@ -437,23 +502,52 @@ def item_html(sess, item):
             out.append(f'<div class="reply"><b>reply {side}</b>\n{esc(p.get(side, ""))}</div>')
     form = [f'<form method="post" data-ajax action="/s/{esc(sess["id"])}/respond">',
             f'<input type="hidden" name="item_id" value="{esc(item["id"])}">']
-    if item["kind"] == "audio-pair":
-        # players labeled only a/b — no titles, no other labeling.
-        # hidden listen fields carry any prior answer's totals so the
-        # js tracker accumulates on top instead of restarting at zero.
-        listen = sanitize_listen(cur.get("listen"))
-        for side in ("a", "b"):
+    if item["kind"] == "tuple":
+        # generalized x-tuple of one data type; members labeled a/b/c/…
+        # unless the payload labels them, no other labeling. answer is
+        # subset selection via per-member checkboxes (empty = neither,
+        # a real answer), plus neither/all preset buttons. audio
+        # members carry hidden listen fields seeded from any prior
+        # answer so the js tracker accumulates across page loads.
+        labels = tuple_labels(p)
+        selected = cur.get("selected") or []
+        # listen tracking is opt-in per item (track_listen: true on an
+        # audio tuple); absent/false tracks and submits nothing. when
+        # on, listened time is shown in the ui — never invisible.
+        tracked = p["type"] == "audio" and bool(p.get("track_listen"))
+        listen = sanitize_listen(cur.get("listen"), labels)
+        for member, label in zip(p["members"], labels):
+            on = label in selected
+            if p["type"] == "audio":
+                content = (f'<audio controls preload="metadata" '
+                           f'data-side="{esc(label)}"'
+                           f'{" data-track-listen=1" if tracked else ""} '
+                           f'src="{esc(member["src"])}"></audio>')
+                if tracked:
+                    secs = int(listen[label]["played_s"])
+                    content += (f'<div class="muted">listened '
+                                f'<span data-listened-for="{esc(label)}">'
+                                f'{secs // 60}:{secs % 60:02d}</span></div>')
+            elif p["type"] == "image":
+                content = (f'<a class="zoom" href="{esc(member["src"])}">'
+                           f'<img src="{esc(member["src"])}" loading="lazy" '
+                           f'alt="{esc(label)}"></a>')
+            else:
+                content = f'<div class="reply">{esc(member["text"])}</div>'
             form.append(
-                f'<div class="audio-side"><span class="side-label">{side}</span>'
-                f'<audio controls preload="metadata" data-side="{side}" '
-                f'src="{esc(p[side + "_audio"])}"></audio></div>')
-            for field in ("played_s", "plays", "max_pos_s"):
-                form.append(
-                    f'<input type="hidden" name="listen_{side}_{field}" '
-                    f'value="{esc(listen[side][field])}">')
-        for choice in AUDIO_PAIR_CHOICES:
-            form.append(choice_button("choice", choice, choice,
-                                      cur.get("choice") == choice))
+                f'<div class="member{" sel" if on else ""}">'
+                f'<label class="member-toggle">'
+                f'<input type="checkbox" name="selected" value="{esc(label)}"'
+                f'{" checked" if on else ""}> {esc(label)}</label>'
+                f'{content}</div>')
+            if tracked:
+                for field in ("played_s", "plays", "max_pos_s"):
+                    form.append(
+                        f'<input type="hidden" name="listen_{esc(label)}_{field}" '
+                        f'value="{esc(listen[label][field])}">')
+        form.append('<button name="save" value="1">save answer</button>')
+        form.append('<button name="preset" value="neither">neither</button>')
+        form.append('<button name="preset" value="all">all</button>')
     elif item["kind"] == "pairwise":
         for side in ("a", "b"):
             form.append(choice_button("choice", side, f"prefer {side}",
@@ -729,26 +823,44 @@ class Handler(BaseHTTPRequestHandler):
                                   (now(), sid))
                         return self.redirect(f"/s/{sid}")
                     form = urllib.parse.parse_qs(raw.decode())
+                    kind_row = c.execute(
+                        "SELECT kind, payload FROM items WHERE id=? AND session_id=?",
+                        (form["item_id"][0], sid)).fetchone()
                     value = {}
                     if form.get("choice"):
                         value["choice"] = form["choice"][0]
                     if form.get("rating"):
                         value["rating"] = int(form["rating"][0])
-                    listen = {}
-                    for side in ("a", "b"):
-                        fields = {}
-                        for field in ("played_s", "plays", "max_pos_s"):
-                            raw = form.get(f"listen_{side}_{field}", [""])[0]
-                            try:
-                                fields[field] = float(raw)
-                            except ValueError:
-                                fields[field] = 0
-                        listen[side] = fields
-                    if any(any(v for v in s.values()) for s in listen.values()):
-                        value["listen"] = listen
-                    kind_row = c.execute(
-                        "SELECT kind FROM items WHERE id=? AND session_id=?",
-                        (form["item_id"][0], sid)).fetchone()
+                    if kind_row and kind_row["kind"] == "tuple":
+                        payload = json.loads(kind_row["payload"])
+                        labels = tuple_labels(payload)
+                        preset = form.get("preset", [""])[0]
+                        if preset == "neither":
+                            value["selected"] = []
+                        elif preset == "all":
+                            value["selected"] = labels
+                        elif preset:
+                            return self.send_json(400, {"error": "bad preset"})
+                        else:
+                            # absent checkboxes = empty selection, which
+                            # is a real answer (neither), not unanswered
+                            value["selected"] = form.get("selected", [])
+                        if (payload.get("type") == "audio"
+                                and payload.get("track_listen")):
+                            listen = {}
+                            for label in labels:
+                                fields = {}
+                                for field in ("played_s", "plays", "max_pos_s"):
+                                    raw_v = form.get(
+                                        f"listen_{label}_{field}", [""])[0]
+                                    try:
+                                        fields[field] = float(raw_v)
+                                    except ValueError:
+                                        fields[field] = 0
+                                listen[label] = fields
+                            if any(any(v for v in s.values())
+                                   for s in listen.values()):
+                                value["listen"] = listen
                     if kind_row and kind_row["kind"] != "note" and not value:
                         return self.send_json(400, {"error": "choice required"})
                     save_response(c, sid, form["item_id"][0], value,

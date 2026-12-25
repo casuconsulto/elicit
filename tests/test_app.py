@@ -235,94 +235,150 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("immutable", headers["cache-control"])
 
-    def test_audio_pair_kind_and_listen(self):
-        # payload validation: both audio fields required, text only
-        for bad in ({"prompt": "which one sounds like ai?"},
-                    {"prompt": "q", "a_audio": "/media/x/q01-a.mp3"},
-                    {"prompt": "q", "a_audio": 3, "b_audio": "/media/x/q01-b.mp3"},
-                    {"prompt": "q", "a_audio": " ", "b_audio": "/media/x/q01-b.mp3"}):
+    def test_tuple_kind_generalized(self):
+        # payload validation: type, >=2 members, member field per type,
+        # unique valid labels
+        for bad in ({"prompt": "q", "type": "video",
+                     "members": [{"src": "x"}, {"src": "y"}]},
+                    {"prompt": "q", "type": "audio",
+                     "members": [{"src": "/media/x/q01-a.mp3"}]},
+                    {"prompt": "q", "type": "audio",
+                     "members": [{"src": "/media/x/q01-a.mp3"}, {}]},
+                    {"prompt": "q", "type": "text",
+                     "members": [{"text": "one"}, {"src": "nope"}]},
+                    {"prompt": "q", "type": "audio",
+                     "members": [{"src": "x", "label": "a"},
+                                 {"src": "y", "label": "a"}]},
+                    {"prompt": "q", "type": "audio",
+                     "members": [{"src": "x", "label": "Bad Label"},
+                                 {"src": "y"}]}):
             self.assertEqual(self.req(
                 "POST", "/api/sessions", token="test-agent-token",
-                body={"id": "t-audio-bad", "title": "x", "items": [
-                    {"kind": "audio-pair", "payload": bad}]})[0], 400, bad)
+                body={"id": "t-tuple-bad", "title": "x", "items": [
+                    {"kind": "tuple", "payload": bad}]})[0], 400, bad)
         code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token", body={
-            "id": "t-audio", "title": "ai radar", "items": [
-                {"kind": "audio-pair", "payload": {
-                    "prompt": "which one sounds like ai?",
-                    "a_audio": "/media/ai-radar/q01-a.mp3",
-                    "b_audio": "/media/ai-radar/q01-b.mp3"}},
-                {"kind": "audio-pair", "payload": {
-                    "prompt": "which one sounds like ai?",
-                    "a_audio": "/media/ai-radar/q02-a.mp3",
-                    "b_audio": "/media/ai-radar/q02-b.mp3"}}]})
+            "id": "t-tuple", "title": "ai radar", "items": [
+                {"kind": "tuple", "payload": {
+                    "prompt": "which one sounds like ai?", "type": "audio",
+                    "track_listen": True,
+                    "members": [{"src": "/media/ai-radar/q01-a.mp3"},
+                                {"src": "/media/ai-radar/q01-b.mp3"}]}},
+                {"kind": "tuple", "payload": {
+                    "prompt": "which sound like ai?", "type": "audio",
+                    "track_listen": True,
+                    "members": [{"src": "/media/ai-radar/q02-a.mp3"},
+                                {"src": "/media/ai-radar/q02-b.mp3"},
+                                {"src": "/media/ai-radar/q02-c.mp3"}]}},
+                {"kind": "tuple", "payload": {
+                    "prompt": "which read like ai?", "type": "text",
+                    "members": [{"text": "first reply"},
+                                {"text": "second reply"},
+                                {"text": "third reply"}]}},
+                {"kind": "tuple", "payload": {
+                    "prompt": "which look generated?", "type": "image",
+                    "members": [{"src": "/media/x/a.jpg"},
+                                {"src": "/media/x/b.jpg"}]}},
+                {"kind": "tuple", "payload": {
+                    "prompt": "untracked audio", "type": "audio",
+                    "members": [{"src": "/media/ai-radar/q03-a.mp3"},
+                                {"src": "/media/ai-radar/q03-b.mp3"}]}}]})
         self.assertEqual(code, 201, body)
         _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
         cookie = headers["set-cookie"].split(";")[0]
-        for view in ("/s/t-audio", "/s/t-audio/one"):
+        for view in ("/s/t-tuple", "/s/t-tuple/one"):
             code, body, _ = self.req("GET", view, cookie=cookie)
             self.assertEqual(code, 200)
             self.assertIn('data-side="a"', body)
             self.assertIn('data-side="b"', body)
-            self.assertIn(">a</span>", body)
-            self.assertIn(">b</span>", body)
-            for choice in ("a", "b", "neither", "both"):
-                self.assertIn(f'name="choice" value="{choice}"', body)
+            self.assertIn('type="checkbox" name="selected" value="a"', body)
+            self.assertIn('name="preset" value="neither"', body)
+            self.assertIn('name="preset" value="all"', body)
             self.assertIn('name="note"', body)
-            # no titles/labels beyond a and b on the players
-            self.assertNotIn("q01-a.mp3\" title", body)
-            self.assertNotIn("<title>", body.split("q01-a.mp3")[0][-200:])
-        # choice set enforced server-side, api and form
+        code, body, _ = self.req("GET", "/s/t-tuple", cookie=cookie)
+        # 3-member tuple labels a/b/c; text and image members render
+        # through the same kind
+        self.assertIn('data-side="c"', body)
+        self.assertIn("first reply", body)
+        self.assertIn('src="/media/x/a.jpg"', body)
+        # selected must name members only, api and form
         self.assertEqual(self.req(
-            "POST", "/api/sessions/t-audio/responses", token="test-agent-token",
-            body={"item_id": "t-audio-1", "value": {"choice": "prefer-a"}})[0], 400)
+            "POST", "/api/sessions/t-tuple/responses", token="test-agent-token",
+            body={"item_id": "t-tuple-1", "value": {"selected": ["z"]}})[0], 400)
         self.assertEqual(self.req(
-            "POST", "/s/t-audio/respond", cookie=cookie,
-            form="item_id=t-audio-1&choice=maybe")[0], 400)
-        # no-js form answer: listen absent -> stored as zeros
+            "POST", "/api/sessions/t-tuple/responses", token="test-agent-token",
+            body={"item_id": "t-tuple-1", "value": {"choice": "a"}})[0], 400)
         self.assertEqual(self.req(
-            "POST", "/s/t-audio/respond", cookie=cookie,
-            form="item_id=t-audio-2&choice=neither&note=both+human+to+me")[0], 303)
-        # js-shaped answer with listen totals, junk clamped
+            "POST", "/s/t-tuple/respond", cookie=cookie,
+            form="item_id=t-tuple-1&selected=z")[0], 400)
+        # empty selection via neither preset: answered, distinct from
+        # unanswered; no-js listen absent -> zeros
+        self.assertEqual(self.req(
+            "POST", "/s/t-tuple/respond", cookie=cookie,
+            form="item_id=t-tuple-2&preset=neither&note=none+of+them")[0], 303)
+        # js-shaped audio answer with listen totals, junk clamped
         code, body, _ = self.req(
-            "POST", "/s/t-audio/respond", cookie=cookie,
-            form="item_id=t-audio-1&choice=both&note=x"
+            "POST", "/s/t-tuple/respond", cookie=cookie,
+            form="item_id=t-tuple-1&selected=a&selected=b&note=x"
                  "&listen_a_played_s=42.5&listen_a_plays=2&listen_a_max_pos_s=60"
                  "&listen_b_played_s=999999&listen_b_plays=-3&listen_b_max_pos_s=12.25")
         self.assertEqual(code, 303)
-        code, body, _ = self.req("GET", "/api/sessions/t-audio/results",
+        # text tuple subset + image tuple all preset, same kind
+        self.assertEqual(self.req(
+            "POST", "/s/t-tuple/respond", cookie=cookie,
+            form="item_id=t-tuple-3&selected=a&selected=c")[0], 303)
+        self.assertEqual(self.req(
+            "POST", "/s/t-tuple/respond", cookie=cookie,
+            form="item_id=t-tuple-4&preset=all")[0], 303)
+        # untracked audio: listen submitted anyway is not stored
+        self.assertEqual(self.req(
+            "POST", "/s/t-tuple/respond", cookie=cookie,
+            form="item_id=t-tuple-5&selected=a&listen_a_played_s=99")[0], 303)
+        code, body, _ = self.req("GET", "/api/sessions/t-tuple/results",
                                  token="test-agent-token")
         res = json.loads(body)
-        v1, v2 = res["verdicts"][0]["value"], res["verdicts"][1]["value"]
-        self.assertEqual(v1["choice"], "both")
-        self.assertEqual(v1["listen"]["a"],
+        self.assertEqual(res["progress"], {"answered": 5, "total": 5})
+        v = [x["value"] for x in res["verdicts"]]
+        self.assertEqual(v[0]["selected"], ["a", "b"])   # both
+        self.assertEqual(v[0]["listen"]["a"],
                          {"played_s": 42.5, "plays": 2, "max_pos_s": 60.0})
-        self.assertEqual(v1["listen"]["b"]["played_s"], 86400)  # clamped
-        self.assertEqual(v1["listen"]["b"]["plays"], 0)         # clamped
-        self.assertEqual(v2["choice"], "neither")
-        self.assertEqual(v2["listen"]["a"]["played_s"], 0)
-        # re-tap a different choice without replaying: listen survives
+        self.assertEqual(v[0]["listen"]["b"]["played_s"], 86400)  # clamped
+        self.assertEqual(v[0]["listen"]["b"]["plays"], 0)         # clamped
+        self.assertEqual(v[1]["selected"], [])           # neither, answered
+        self.assertEqual(v[1]["listen"]["c"]["played_s"], 0)
+        self.assertEqual(v[2], {"selected": ["a", "c"]})  # no listen, text
+        self.assertEqual(v[3], {"selected": ["a", "b"]})
+        self.assertEqual(v[4], {"selected": ["a"]})  # no listen, untracked
+        # re-answer without replaying: listen survives; api smaller
+        # listen merges by max, never shrinks
         self.assertEqual(self.req(
-            "POST", "/s/t-audio/respond", cookie=cookie,
-            form="item_id=t-audio-1&choice=a&note=y")[0], 303)
-        # api re-answer with smaller listen: merged max, never shrinks
+            "POST", "/s/t-tuple/respond", cookie=cookie,
+            form="item_id=t-tuple-1&selected=a&note=y")[0], 303)
         self.assertEqual(self.req(
-            "POST", "/api/sessions/t-audio/responses", token="test-agent-token",
-            body={"item_id": "t-audio-1", "value": {
-                "choice": "b",
+            "POST", "/api/sessions/t-tuple/responses", token="test-agent-token",
+            body={"item_id": "t-tuple-1", "value": {
+                "selected": [],
                 "listen": {"a": {"played_s": 50, "plays": 1, "max_pos_s": 55},
                            "b": {"played_s": "junk", "plays": True}}}})[0], 200)
-        code, body, _ = self.req("GET", "/api/sessions/t-audio/results",
+        code, body, _ = self.req("GET", "/api/sessions/t-tuple/results",
                                  token="test-agent-token")
         v1 = json.loads(body)["verdicts"][0]["value"]
-        self.assertEqual(v1["choice"], "b")
+        self.assertEqual(v1["selected"], [])
         self.assertEqual(v1["listen"]["a"],
                          {"played_s": 50.0, "plays": 2, "max_pos_s": 60.0})
         self.assertEqual(v1["listen"]["b"]["max_pos_s"], 12.25)
-        # saved state marked non-color-only; hidden fields carry totals
-        code, body, _ = self.req("GET", "/s/t-audio", cookie=cookie)
-        self.assertRegex(body, r'class="sel" name="choice" value="b" '
-                               r'aria-pressed="true"')
+        # saved state: checkbox checked + member marked, not color-only;
+        # hidden fields carry listen totals across reloads
+        self.req("POST", "/s/t-tuple/respond", cookie=cookie,
+                 form="item_id=t-tuple-1&selected=b")
+        code, body, _ = self.req("GET", "/s/t-tuple", cookie=cookie)
+        self.assertIn('class="member sel"', body)
+        self.assertRegex(body, r'type="checkbox" name="selected" value="b" checked')
         self.assertIn('name="listen_a_played_s" value="50.0"', body)
+        # tracked players show listened time; untracked have no
+        # listen fields or tracking attribute at all
+        self.assertIn('data-listened-for="a">0:50<', body)
+        self.assertEqual(body.count('data-track-listen=1'), 5)  # 2+3 tracked, untracked none
+        self.assertNotIn('listen_a_played_s" value="99', body)
         # tracker js present: seek cannot inflate (wall-clock cap)
         self.assertIn("Math.min(delta,wall+0.25)", body)
         self.assertIn("audio[data-side]", body)

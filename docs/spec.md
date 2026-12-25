@@ -32,21 +32,32 @@ oz says "done" in chat; the agent GETs results. no files change hands.
   verdict {prompt, subject?, options[] default right/wrong/other},
   choice {prompt, options[]}, rating {prompt, min, max},
   note {prompt}, image-verdict {prompt, image_url?|images[] grid, options[]},
-  audio-pair {prompt, a_audio, b_audio} (media paths/urls; players
-  labeled only a and b, no titles or other labeling; answer
-  a|b|neither|both — neither/both are valid perception data even when
-  the pair's sealed truth is one of each).
+  tuple {prompt, type: audio|image|text, members: [{src|text, label?}]}
+  — generalized x-tuple of one data type (oz dec 24: generalize the
+  tuple, add audio as a supported type; a future type is a new member
+  renderer, not a new kind). labels default a/b/c/… by position, no
+  other labeling unless the payload labels members. answer is subset
+  selection: which members match the prompt property. for a 2-member
+  tuple that is exactly a, b, neither (empty), both (all) —
+  neither/both are valid perception data even when the sealed truth
+  is one of each.
   payload is opaque beyond the fields the renderer reads; unknown fields
   round-trip. sealed data (a/b mappings, model names) never enters the
   service — it stays with the creating agent.
 - response: item_id (unique — re-answering replaces), value (json:
   {choice} | {rating} | {note} combos), note, created_at, updated_at.
-  audio-pair value: {choice, listen:{a:{played_s,plays,max_pos_s},
-  b:{...}}} — played seconds accumulate actual playback in the browser
-  (seeking cannot inflate them), totals carry across page loads via
-  hidden fields seeded from the prior answer, and the server clamps
-  and merges (per-field max) so re-answering without replaying never
-  loses listen data. no-js answers store zero listen.
+  tuple value: {selected: [labels]} (empty = neither, distinct from
+  unanswered; server validates labels against members). audio tuples
+  may opt in to per-member engagement with payload track_listen: true
+  (absent/false = no listen fields tracked or submitted; listened
+  time shown in the player ui when on, never invisible):
+  listen:{<label>:{played_s,plays,
+  max_pos_s}} — played seconds accumulate actual playback in the
+  browser (seeking cannot inflate them), totals carry across page
+  loads via hidden fields seeded from the prior answer, and the
+  server clamps and merges (per-field max) so re-answering without
+  replaying never loses listen data. no-js answers store zero
+  listen. other member types carry no engagement data.
   partial saves are the norm; progress = answered/total.
 
 ## api (bearer agent token, or oz session cookie)

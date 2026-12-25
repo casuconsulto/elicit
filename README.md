@@ -38,12 +38,17 @@ session json:
 
 item kinds: `pairwise` {prompt,a,b}, `verdict`/`choice`/`image-verdict`
 {prompt, options[], subject?, image_url?, images[] (member grid)}, `rating` {prompt,min,max},
-`note` {prompt}, `audio-pair` {prompt, a_audio, b_audio} — two players
-labeled only a and b, answer a/b/neither/both plus a note; per-player
-listen time (played seconds, plays, furthest position) is tracked in
-the browser and saved with the response as
-`value.listen.{a,b}.{played_s,plays,max_pos_s}`. payload fields beyond
-those round-trip untouched.
+`note` {prompt}, `tuple` {prompt, type, members[]} — a generalized
+x-tuple of one data type (`audio`/`image`/`text`; members
+{src|text, label?}, labels default a/b/c/… by position, no other
+labeling). answer is subset selection — which members match the
+prompt — saved as `value.selected` (empty list = neither, a real
+answer; all members = both/all), plus a note. audio tuples can opt
+in to listen tracking with payload `track_listen: true` (absent/false
+tracks nothing; listened time is shown in the player ui when on):
+per-member played seconds/plays/furthest position, saved as
+`value.listen.<label>.{played_s,plays,max_pos_s}`.
+payload fields beyond those round-trip untouched.
 sealed data (a/b mappings, model names) never goes in — keep it with the
 creating agent and join on item_id when reading results.
 
