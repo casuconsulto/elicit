@@ -56,8 +56,13 @@ oz says "done" in chat; the agent GETs results. no files change hands.
   browser (seeking cannot inflate them), totals carry across page
   loads via hidden fields seeded from the prior answer, and the
   server clamps and merges (per-field max) so re-answering without
-  replaying never loses listen data. no-js answers store zero
-  listen. any tuple may opt in to general engagement with payload
+  replaying never loses listen data. totals also flush on their
+  own (pause/ended, 15s periodic while playing, visibility/page
+  hide) as listen-only saves: server merges totals, preserves any
+  selection/note exactly, and a pre-answer flush does not count as
+  answered (progress/one-by-one key on selected/choice/rating
+  presence). seeded totals restore listened time + furthest
+  marker on reload. no-js answers store zero listen. any tuple may opt in to general engagement with payload
   track_engagement: true: engagement:{<label>:{dwell_s,expands,
   max_frac}}, shown in ui, server clamps/merges by max; absent/false
   tracks nothing. record = key/value rows, nested expands; code =

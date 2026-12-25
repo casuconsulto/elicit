@@ -383,6 +383,95 @@ class ElicitTest(unittest.TestCase):
         self.assertIn("Math.min(delta,wall+0.25)", body)
         self.assertIn("audio[data-side]", body)
 
+    def test_listen_tracking_flush_preserves_answer(self):
+        # regression 2026-12-24: oz listened on iphone (waveforms
+        # moved) but every saved listen value was zeros. mechanism:
+        # HTMLMediaElement is not form-associated, so audio.form is
+        # undefined and writeListen() always bailed before touching
+        # the hidden fields. tracker must find its form via closest().
+        code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token", body={
+            "id": "t-listen", "title": "listen flush", "items": [
+                {"kind": "tuple", "payload": {
+                    "prompt": "which one sounds like ai?", "type": "audio",
+                    "track_listen": True,
+                    "members": [{"src": "/media/x/q01-a.mp3"},
+                                {"src": "/media/x/q01-b.mp3"}]}},
+                {"kind": "tuple", "payload": {
+                    "prompt": "which one sounds like ai?", "type": "audio",
+                    "track_listen": True,
+                    "members": [{"src": "/media/x/q02-a.mp3"},
+                                {"src": "/media/x/q02-b.mp3"}]}}]})
+        self.assertEqual(code, 201, body)
+        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
+        cookie = headers["set-cookie"].split(";")[0]
+        code, body, _ = self.req("GET", "/s/t-listen", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertNotIn("a.form", body)
+        self.assertIn("closest('form')", body)
+        # robust flush hooks: pause/ended save, periodic + hide flush
+        self.assertIn("saveListen", body)
+        self.assertIn("visibilitychange", body)
+        self.assertIn("pagehide", body)
+        # listen-only flush before any answer: totals save, but the
+        # item is not answered (no fake neither) and one-by-one
+        # still presents it
+        code, body, _ = self.req(
+            "POST", "/s/t-listen/respond", cookie=cookie,
+            headers={"x-elicit-ajax": "1"},
+            form="item_id=t-listen-1&listen_only=1"
+                 "&listen_a_played_s=31.5&listen_a_plays=1&listen_a_max_pos_s=31.5"
+                 "&listen_b_played_s=12&listen_b_plays=1&listen_b_max_pos_s=40")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["progress"],
+                         {"answered": 0, "total": 2})
+        code, body, _ = self.req("GET", "/api/sessions/t-listen/results",
+                                 token="test-agent-token")
+        res = json.loads(body)
+        self.assertEqual(res["progress"], {"answered": 0, "total": 2})
+        v = res["verdicts"][0]["value"]
+        self.assertNotIn("selected", v)
+        self.assertEqual(v["listen"]["a"]["played_s"], 31.5)
+        code, body, _ = self.req("GET", "/s/t-listen/one", cookie=cookie)
+        self.assertIn('id="t-listen-1"', body)
+        # restore on reload: hidden fields seed the tracker, listened
+        # time re-renders, furthest marker state seeds from max_pos
+        self.assertIn('name="listen_a_played_s" value="31.5"', body)
+        self.assertIn('name="listen_b_max_pos_s" value="40.0"', body)
+        self.assertIn('data-listened-for="a">0:31<', body)
+        self.assertIn("maxPos:num(fd.max_pos_s)", body)
+        # answer, then a later listen-only flush (even one carrying
+        # stale selected/note fields) preserves selection + note and
+        # merges listen by max
+        self.assertEqual(self.req(
+            "POST", "/s/t-listen/respond", cookie=cookie,
+            form="item_id=t-listen-1&selected=b&note=keep+me")[0], 303)
+        code, body, _ = self.req(
+            "POST", "/s/t-listen/respond", cookie=cookie,
+            headers={"x-elicit-ajax": "1"},
+            form="item_id=t-listen-1&listen_only=1&selected=a&note=stale"
+                 "&listen_a_played_s=20&listen_a_plays=1&listen_a_max_pos_s=20"
+                 "&listen_b_played_s=55&listen_b_plays=2&listen_b_max_pos_s=55")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["progress"],
+                         {"answered": 1, "total": 2})
+        # api listen-only value (no selected) preserves too
+        self.assertEqual(self.req(
+            "POST", "/api/sessions/t-listen/responses", token="test-agent-token",
+            body={"item_id": "t-listen-1", "value": {
+                "listen": {"a": {"played_s": 44, "plays": 2,
+                                 "max_pos_s": 44}}}})[0], 200)
+        code, body, _ = self.req("GET", "/api/sessions/t-listen/results",
+                                 token="test-agent-token")
+        res = json.loads(body)
+        self.assertEqual(res["progress"], {"answered": 1, "total": 2})
+        self.assertEqual(res["verdicts"][0]["value"]["selected"], ["b"])
+        self.assertEqual(res["verdicts"][0]["note"], "keep me")
+        listen = res["verdicts"][0]["value"]["listen"]
+        self.assertEqual(listen["a"],
+                         {"played_s": 44.0, "plays": 2, "max_pos_s": 44.0})
+        self.assertEqual(listen["b"],
+                         {"played_s": 55.0, "plays": 2, "max_pos_s": 55.0})
+
     def test_tuple_waveform_peaks(self):
         # peaks validation: audio only, 2-400 finite numbers
         for bad in ({"prompt": "q", "type": "audio", "members": [

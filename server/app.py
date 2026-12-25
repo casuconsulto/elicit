@@ -97,12 +97,20 @@ def now():
     return int(time.time())
 
 
+def has_answer(value):
+    """true when a response value carries an actual answer (selected/choice/rating), not just listen/engagement totals flushed before answering."""
+    return isinstance(value, dict) and any(
+        k in value for k in ("selected", "choice", "rating"))
+
+
 def session_dict(c, row):
-    """session row as dict plus answered/total progress counts."""
+    """session row as dict plus answered/total progress counts. listen-only flushes save totals without counting as answered."""
     total = c.execute("SELECT COUNT(*) FROM items WHERE session_id=?",
                       (row["id"],)).fetchone()[0]
-    answered = c.execute("SELECT COUNT(*) FROM responses WHERE session_id=?",
-                         (row["id"],)).fetchone()[0]
+    answered = sum(
+        1 for r in c.execute(
+            "SELECT value FROM responses WHERE session_id=?", (row["id"],))
+        if has_answer(json.loads(r["value"])))
     d = dict(row)
     d["progress"] = {"answered": answered, "total": total}
     return d
@@ -187,9 +195,11 @@ def get_session(c, sid):
     items = []
     for r in c.execute("SELECT * FROM items WHERE session_id=? ORDER BY position", (sid,)):
         resp = c.execute("SELECT * FROM responses WHERE item_id=?", (r["id"],)).fetchone()
+        value = json.loads(resp["value"]) if resp else None
         items.append({"id": r["id"], "position": r["position"], "kind": r["kind"],
                       "payload": json.loads(r["payload"]),
-                      "response": ({"value": json.loads(resp["value"]),
+                      "answered": has_answer(value),
+                      "response": ({"value": value,
                                     "note": resp["note"],
                                     "updated_at": resp["updated_at"]} if resp else None)})
     d["items"] = items
@@ -276,31 +286,38 @@ def save_response(c, sid, item_id, value, note=""):
     if row["kind"] == "tuple":
         payload = json.loads(row["payload"])
         labels = tuple_labels(payload)
-        selected = value.get("selected")
-        if (not isinstance(selected, list)
-                or any(s not in labels for s in selected)):
-            raise ValueError("tuple selected must be a list of member labels")
-        value = {**value,
-                 "selected": [label for label in labels if label in selected]}
-        if payload.get("type") == "audio" and payload.get("track_listen"):
-            prior = c.execute("SELECT value FROM responses WHERE item_id=?",
-                              (item_id,)).fetchone()
-            prior_listen = sanitize_listen(
-                json.loads(prior["value"]).get("listen") if prior else None,
-                labels)
+        prior = c.execute("SELECT value, note FROM responses WHERE item_id=?",
+                          (item_id,)).fetchone()
+        prior_value = json.loads(prior["value"]) if prior else {}
+        tracked = (payload.get("type") == "audio"
+                   and payload.get("track_listen"))
+        # listen-only flush (pause/periodic/page-hide, before or after
+        # answering): merge totals into whatever is already saved,
+        # preserving selection and note exactly; with no prior answer
+        # it stores totals only and does not count as answered.
+        listen_only = tracked and "selected" not in value and "listen" in value
+        if listen_only:
+            new_listen = value["listen"]
+            value = {**prior_value, "listen": new_listen}
+            note = prior["note"] if prior else ""
+        else:
+            selected = value.get("selected")
+            if (not isinstance(selected, list)
+                    or any(s not in labels for s in selected)):
+                raise ValueError("tuple selected must be a list of member labels")
+            value = {**value,
+                     "selected": [label for label in labels if label in selected]}
+        if tracked:
             value["listen"] = merge_listen(
-                prior_listen, sanitize_listen(value.get("listen"), labels),
+                sanitize_listen(prior_value.get("listen"), labels),
+                sanitize_listen(value.get("listen"), labels),
                 labels)
         else:
             value.pop("listen", None)
         if payload.get("track_engagement"):
-            prior = c.execute("SELECT value FROM responses WHERE item_id=?",
-                              (item_id,)).fetchone()
-            prior_eng = sanitize_engagement(
-                json.loads(prior["value"]).get("engagement") if prior else None,
-                labels)
             value["engagement"] = merge_engagement(
-                prior_eng, sanitize_engagement(value.get("engagement"), labels),
+                sanitize_engagement(prior_value.get("engagement"), labels),
+                sanitize_engagement(value.get("engagement"), labels),
                 labels)
         else:
             value.pop("engagement", None)
@@ -419,12 +436,17 @@ document.querySelectorAll('audio[data-side]').forEach(a=>{
 // seek forward cannot inflate played time; hidden fields are seeded
 // with any prior answer's totals, so totals carry across page loads.
 const listenState=new Map();
+// audio is not a form-associated element: its .form is undefined even
+// inside a form (2026-12-24 bug: tracking state accumulated and the
+// waveform marker moved, but hidden fields never got written and
+// every saved listen value was zeros). always closest('form').
+function listenForm(a){return a.closest('form');}
 function listenFields(f,side){
  const g=n=>f.querySelector('input[name=listen_'+side+'_'+n+']');
  return{played_s:g('played_s'),plays:g('plays'),max_pos_s:g('max_pos_s')};}
 function writeListen(a){
- const st=listenState.get(a);if(!st||!a.form)return;
- const fd=listenFields(a.form,a.dataset.side);
+ const st=listenState.get(a),f=listenForm(a);if(!st||!f)return;
+ const fd=listenFields(f,a.dataset.side);
  if(fd.played_s)fd.played_s.value=st.played.toFixed(3);
  if(fd.plays)fd.plays.value=st.plays;
  if(fd.max_pos_s)fd.max_pos_s.value=st.maxPos.toFixed(3);
@@ -440,8 +462,34 @@ function flushListen(a){
  st.maxPos=Math.max(st.maxPos,a.currentTime);
  st.lastTime=a.currentTime;st.lastWall=performance.now();
  writeListen(a);}
+// listen totals save on their own (pause/ended, every 15s while
+// playing, page hide) via listen_only=1: server merges totals and
+// preserves any selection/note, and a flush before answering does
+// not count as answered. no choice re-tap required.
+function listenSignature(f){
+ return[...f.querySelectorAll('input[name^=listen_]')]
+  .map(i=>i.name+'='+i.value).join('&');}
+function saveListen(f){
+ if(!f||f.dataset.listenSaving)return;
+ f.querySelectorAll('audio[data-track-listen]').forEach(flushListen);
+ const sig=listenSignature(f);
+ if(sig===f.dataset.listenSaved)return;
+ const body=new URLSearchParams();
+ body.set('item_id',f.querySelector('input[name=item_id]').value);
+ body.set('listen_only','1');
+ f.querySelectorAll('input[name^=listen_]').forEach(i=>body.set(i.name,i.value));
+ f.dataset.listenSaving='1';
+ fetch(f.action,{method:'POST',body,keepalive:true,
+  headers:{'x-elicit-ajax':'1'}}).then(async r=>{
+  if(r.ok){f.dataset.listenSaved=sig;const d=await r.json();
+   const bar=document.getElementById('bar');
+   if(bar&&d.progress)bar.textContent='answered '+d.progress.answered+' / '+d.progress.total;}
+ }).catch(()=>{}).finally(()=>{delete f.dataset.listenSaving;});}
 document.querySelectorAll('audio[data-track-listen]').forEach(a=>{
- const fd=a.form?listenFields(a.form,a.dataset.side):{};
+ const f=listenForm(a);
+ const fd=f?listenFields(f,a.dataset.side):{};
+ if(f&&f.dataset.listenSaved===undefined)
+  f.dataset.listenSaved=listenSignature(f);
  const num=el=>{const v=parseFloat(el&&el.value);return isFinite(v)&&v>0?v:0};
  listenState.set(a,{played:num(fd.played_s),plays:Math.round(num(fd.plays)),
   maxPos:num(fd.max_pos_s),playing:false,seeking:false,lastTime:0,lastWall:0});
@@ -460,7 +508,22 @@ document.querySelectorAll('audio[data-track-listen]').forEach(a=>{
   st.seeking=false;st.lastTime=a.currentTime;st.lastWall=performance.now();
   st.maxPos=Math.max(st.maxPos,a.currentTime);writeListen(a);});
  ['pause','ended'].forEach(ev=>a.addEventListener(ev,()=>{
-  flushListen(a);listenState.get(a).playing=false;writeListen(a);}));});
+  flushListen(a);listenState.get(a).playing=false;writeListen(a);
+  saveListen(listenForm(a));}));});
+setInterval(()=>{
+ const forms=new Set();
+ document.querySelectorAll('audio[data-track-listen]').forEach(a=>{
+  const st=listenState.get(a);
+  if(st&&st.playing)forms.add(listenForm(a));});
+ forms.forEach(saveListen);},15000);
+function flushAllListen(){
+ const forms=new Set();
+ document.querySelectorAll('audio[data-track-listen]').forEach(a=>{
+  flushListen(a);forms.add(listenForm(a));});
+ forms.forEach(saveListen);}
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden)flushAllListen();});
+addEventListener('pagehide',flushAllListen);
 // audio waveforms (payload peaks): bars fill/darken along progress,
 // playhead line + time readout, furthest-listened tick when listen
 // tracking is on. distinctions are opacity + marker + numbers, never
@@ -561,6 +624,8 @@ document.querySelectorAll('form[data-ajax]').forEach(f=>{
   const r=await fetch(f.action,{method:'POST',body:new URLSearchParams(fd),
     headers:{'x-elicit-ajax':'1'}});
   if(r.ok){const d=await r.json();
+    if(f.querySelector('audio[data-track-listen]'))
+     f.dataset.listenSaved=listenSignature(f);
     const bar=document.getElementById('bar');
     if(bar&&d.progress)bar.textContent='answered '+d.progress.answered+' / '+d.progress.total;
     const st=f.querySelector('.saved');if(st)st.textContent='saved ✓';
@@ -790,7 +855,7 @@ def item_html(sess, item):
         form.append(choice_button("choice", "noted", "save note",
                                   cur.get("choice") == "noted"))
     else:
-        form.append('<span class="saved muted">' + ("saved ✓" if resp else "") + "</span>")
+        form.append('<span class="saved muted">' + ("saved ✓" if has_answer(cur) else "") + "</span>")
     form.append("</form>")
     out += form + ["</div>"]
     return "".join(out)
@@ -960,7 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
                         f'<p><a href="/s/{esc(sess["id"])}">list view</a> · '
                         f'<a href="/s/{esc(sess["id"])}/one">one by one</a></p>')
                 if m.group(2):
-                    nxt = next((i for i in sess["items"] if not i["response"]), None)
+                    nxt = next((i for i in sess["items"] if not i["answered"]), None)
                     body = item_html(sess, nxt) if nxt else "<p>all answered. 🎉</p>"
                 else:
                     body = "".join(item_html(sess, i) for i in sess["items"])
@@ -1059,17 +1124,25 @@ class Handler(BaseHTTPRequestHandler):
                     if kind_row and kind_row["kind"] == "tuple":
                         payload = json.loads(kind_row["payload"])
                         labels = tuple_labels(payload)
-                        preset = form.get("preset", [""])[0]
-                        if preset == "neither":
-                            value["selected"] = []
-                        elif preset == "all":
-                            value["selected"] = labels
-                        elif preset:
-                            return self.send_json(400, {"error": "bad preset"})
+                        # listen-only flush: totals only, selection and
+                        # note in the form are ignored (server merge
+                        # preserves whatever is already saved)
+                        listen_only = bool(form.get("listen_only"))
+                        if listen_only:
+                            value.pop("choice", None)
+                            value.pop("rating", None)
                         else:
-                            # absent checkboxes = empty selection, which
-                            # is a real answer (neither), not unanswered
-                            value["selected"] = form.get("selected", [])
+                            preset = form.get("preset", [""])[0]
+                            if preset == "neither":
+                                value["selected"] = []
+                            elif preset == "all":
+                                value["selected"] = labels
+                            elif preset:
+                                return self.send_json(400, {"error": "bad preset"})
+                            else:
+                                # absent checkboxes = empty selection,
+                                # a real answer (neither), not unanswered
+                                value["selected"] = form.get("selected", [])
                         if (payload.get("type") == "audio"
                                 and payload.get("track_listen")):
                             listen = {}
@@ -1083,8 +1156,9 @@ class Handler(BaseHTTPRequestHandler):
                                     except ValueError:
                                         fields[field] = 0
                                 listen[label] = fields
-                            if any(any(v for v in s.values())
-                                   for s in listen.values()):
+                            if listen_only or any(
+                                    any(v for v in s.values())
+                                    for s in listen.values()):
                                 value["listen"] = listen
                         if payload.get("track_engagement"):
                             engagement = {}

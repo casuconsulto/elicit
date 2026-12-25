@@ -47,7 +47,10 @@ answer; all members = both/all), plus a note. audio tuples can opt
 in to listen tracking with payload `track_listen: true` (absent/false
 tracks nothing; listened time is shown in the player ui when on):
 per-member played seconds/plays/furthest position, saved as
-`value.listen.<label>.{played_s,plays,max_pos_s}`. audio members may
+`value.listen.<label>.{played_s,plays,max_pos_s}`. totals flush on
+pause/ended, every 15s while playing, and page hide — no answer
+re-tap needed; a flush before answering saves totals without
+counting as answered, and never overwrites selection or note. audio members may
 carry `peaks` (normalized amplitudes, `tools/peaks.py <file>` computes
 them): the player renders a waveform that fills along progress with a
 playhead, furthest-listened tick, and time readout; tap seeks. no
