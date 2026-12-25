@@ -383,6 +383,68 @@ class ElicitTest(unittest.TestCase):
         self.assertIn("Math.min(delta,wall+0.25)", body)
         self.assertIn("audio[data-side]", body)
 
+    def test_tuple_waveform_peaks(self):
+        # peaks validation: audio only, 2-400 finite numbers
+        for bad in ({"prompt": "q", "type": "audio", "members": [
+                        {"src": "x", "peaks": [0.5]}, {"src": "y"}]},
+                    {"prompt": "q", "type": "audio", "members": [
+                        {"src": "x", "peaks": [0.1] * 401}, {"src": "y"}]},
+                    {"prompt": "q", "type": "audio", "members": [
+                        {"src": "x", "peaks": [0.1, "loud"]}, {"src": "y"}]},
+                    {"prompt": "q", "type": "text", "members": [
+                        {"text": "x", "peaks": [0.1, 0.2]}, {"text": "y"}]}):
+            self.assertEqual(self.req(
+                "POST", "/api/sessions", token="test-agent-token",
+                body={"id": "t-wave-bad", "title": "x", "items": [
+                    {"kind": "tuple", "payload": bad}]})[0], 400, bad)
+        code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token", body={
+            "id": "t-wave", "title": "wave", "items": [
+                {"kind": "tuple", "payload": {
+                    "prompt": "which one sounds like ai?", "type": "audio",
+                    "track_listen": True,
+                    "members": [
+                        {"src": "/media/ai-radar/q01-a.mp3",
+                         "peaks": [0.1, 2.5, -1, 0.9]},  # clamped in render
+                        {"src": "/media/ai-radar/q01-b.mp3"}]}}]})
+        self.assertEqual(code, 201, body)
+        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
+        cookie = headers["set-cookie"].split(";")[0]
+        code, body, _ = self.req("GET", "/s/t-wave", cookie=cookie)
+        self.assertEqual(code, 200)
+        # waveform only for the member with peaks; plain player fallback
+        self.assertEqual(body.count('class="wave"'), 1)
+        self.assertIn('data-wave-for="a"', body)
+        self.assertIn('data-peaks="[0.1, 1.0, 0.0, 0.9]"', body)
+        self.assertIn('data-time-for="a"', body)
+        self.assertIn('role="slider"', body)
+        self.assertEqual(body.count("<audio"), 2)
+        # progress fill + playhead + seek js present
+        self.assertIn("canvas.wave", body)
+        self.assertIn("seekTo", body)
+
+    def test_peaks_tool(self):
+        import math
+        import struct
+        import wave
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
+        import peaks as peaks_tool
+        path = os.path.join(self.tmp, "tone.wav")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            frames = b""
+            for i in range(8000):  # 0.5s quiet, 0.5s loud
+                amp = 1000 if i < 4000 else 20000
+                frames += struct.pack("<h", int(amp * math.sin(i / 10)))
+            w.writeframes(frames)
+        got = peaks_tool.compute_peaks(path, buckets=10)
+        self.assertEqual(len(got), 10)
+        self.assertTrue(all(0 <= p <= 1 for p in got))
+        self.assertLess(max(got[:5]), 0.2)
+        self.assertGreater(min(got[5:]), 0.8)
+        self.assertEqual(max(got), 1.0)
+
     def test_audio_media_gated_and_range(self):
         media = os.path.join(self.tmp, "media", "ai-radar")
         os.makedirs(media, exist_ok=True)

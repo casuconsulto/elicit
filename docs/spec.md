@@ -58,6 +58,12 @@ oz says "done" in chat; the agent GETs results. no files change hands.
   server clamps and merges (per-field max) so re-answering without
   replaying never loses listen data. no-js answers store zero
   listen. other member types carry no engagement data.
+  audio members may carry peaks (2-400 normalized amplitudes,
+  tools/peaks.py computes them via ffmpeg): waveform bars fill/darken
+  along progress with a playhead marker, furthest-listened tick
+  (tracked items), and time readout — opacity/marker/numbers, never
+  color alone; tap/click or arrow keys seek. no peaks = plain
+  player fallback.
   partial saves are the norm; progress = answered/total.
 
 ## api (bearer agent token, or oz session cookie)

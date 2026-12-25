@@ -139,6 +139,17 @@ def create_session(c, body):
                 field = "text" if p["type"] == "text" else "src"
                 if not isinstance(m.get(field), str) or not m[field].strip():
                     raise ValueError(f"tuple {p['type']} member needs {field}")
+                if "peaks" in m:
+                    peaks = m["peaks"]
+                    if (p["type"] != "audio" or not isinstance(peaks, list)
+                            or not 2 <= len(peaks) <= 400
+                            or any(isinstance(x, bool)
+                                   or not isinstance(x, (int, float))
+                                   or x != x or x in (float("inf"),
+                                                      float("-inf"))
+                                   for x in peaks)):
+                        raise ValueError(
+                            "tuple audio member peaks must be 2-400 numbers")
     if c.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
         raise ValueError("session exists")
     c.execute("INSERT INTO sessions VALUES (?,?,?,?,?,'open',?,?)",
@@ -332,6 +343,9 @@ border-radius:999px;padding:4px 12px;font-size:13px}
 font-weight:800;font-size:20px}
 .member-toggle input[type=checkbox]{width:30px;height:30px;flex:none;accent-color:var(--acc)}
 audio{width:100%;min-height:52px;display:block;margin:4px 0}
+canvas.wave{width:100%;height:64px;display:block;margin:4px 0;cursor:pointer;
+border:1px solid var(--line);border-radius:8px;touch-action:manipulation}
+canvas.wave:focus{outline:3px solid var(--acc);outline-offset:2px}
 """
 
 JS = """
@@ -398,6 +412,61 @@ document.querySelectorAll('audio[data-track-listen]').forEach(a=>{
   st.maxPos=Math.max(st.maxPos,a.currentTime);writeListen(a);});
  ['pause','ended'].forEach(ev=>a.addEventListener(ev,()=>{
   flushListen(a);listenState.get(a).playing=false;writeListen(a);}));});
+// audio waveforms (payload peaks): bars fill/darken along progress,
+// playhead line + time readout, furthest-listened tick when listen
+// tracking is on. distinctions are opacity + marker + numbers, never
+// color alone. tap/click seeks; arrow keys seek when focused.
+function fmtTime(s){if(!isFinite(s)||s<0)return'--:--';s=Math.floor(s);
+ return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
+document.querySelectorAll('canvas.wave').forEach(cv=>{
+ const member=cv.closest('.member');
+ const a=member.querySelector('audio[data-side]');
+ const peaks=JSON.parse(cv.dataset.peaks||'[]');
+ const timeEl=member.querySelector('[data-time-for]');
+ function draw(){
+  const dpr=window.devicePixelRatio||1;
+  const w=cv.clientWidth,h=cv.clientHeight;
+  if(!w)return;
+  if(cv.width!==Math.round(w*dpr)){cv.width=w*dpr;cv.height=h*dpr;}
+  const ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  const dur=a.duration||0,frac=dur?a.currentTime/dur:0;
+  const fg=getComputedStyle(document.body).getPropertyValue('--fg');
+  const acc=getComputedStyle(document.body).getPropertyValue('--acc');
+  const bw=w/peaks.length;
+  peaks.forEach((p,i)=>{
+   const bh=Math.max(2,p*(h-8)),x=i*bw;
+   const played=(i+0.5)/peaks.length<=frac;
+   ctx.globalAlpha=played?1:0.28;
+   ctx.fillStyle=played?acc:fg;
+   ctx.fillRect(x+0.5,(h-bh)/2,Math.max(1,bw-1),bh);});
+  ctx.globalAlpha=1;
+  // furthest-listened tick (tracked items only): short bar at top
+  const st=listenState.get(a);
+  if(st&&dur&&st.maxPos>0){
+   const fx=Math.min(w-2,(st.maxPos/dur)*w);
+   ctx.fillStyle=fg;ctx.fillRect(fx-1,0,2,10);}
+  // playhead: full-height line + triangle at top
+  const px=Math.min(w-1,frac*w);
+  ctx.fillStyle=fg;ctx.fillRect(px-1,0,2,h);
+  ctx.beginPath();ctx.moveTo(px-5,0);ctx.lineTo(px+5,0);
+  ctx.lineTo(px,7);ctx.closePath();ctx.fill();
+  if(timeEl)timeEl.textContent=fmtTime(a.currentTime)+' / '+fmtTime(dur);
+  cv.setAttribute('aria-valuenow',Math.round(frac*100));}
+ ['timeupdate','play','pause','seeked','loadedmetadata','ended']
+  .forEach(ev=>a.addEventListener(ev,draw));
+ addEventListener('resize',draw);
+ function seekTo(clientX){
+  if(!a.duration)return;
+  const r=cv.getBoundingClientRect();
+  const ratio=Math.min(Math.max((clientX-r.left)/r.width,0),1);
+  a.currentTime=ratio*a.duration;draw();}
+ cv.addEventListener('click',e=>seekTo(e.clientX));
+ cv.addEventListener('keydown',e=>{
+  if(!a.duration)return;
+  if(e.key==='ArrowRight'){a.currentTime=Math.min(a.duration,a.currentTime+5);e.preventDefault();}
+  if(e.key==='ArrowLeft'){a.currentTime=Math.max(0,a.currentTime-5);e.preventDefault();}});
+ draw();});
 document.querySelectorAll('form[data-ajax]').forEach(f=>{
  f.addEventListener('submit',async e=>{
   f.querySelectorAll('audio[data-track-listen]').forEach(flushListen);
@@ -519,10 +588,26 @@ def item_html(sess, item):
         for member, label in zip(p["members"], labels):
             on = label in selected
             if p["type"] == "audio":
-                content = (f'<audio controls preload="metadata" '
-                           f'data-side="{esc(label)}"'
-                           f'{" data-track-listen=1" if tracked else ""} '
-                           f'src="{esc(member["src"])}"></audio>')
+                content = ""
+                peaks = member.get("peaks")
+                if peaks:
+                    # waveform bars from payload peaks (clamped 0..1);
+                    # js draws progress fill + playhead + furthest
+                    # marker, tap seeks. no peaks = plain player.
+                    clamped = [round(min(max(float(x), 0.0), 1.0), 3)
+                               for x in peaks]
+                    content += (
+                        f'<canvas class="wave" data-wave-for="{esc(label)}" '
+                        f'data-peaks="{esc(json.dumps(clamped))}" tabindex="0" '
+                        f'role="slider" aria-label="{esc(label)} waveform, '
+                        f'tap to seek" aria-valuemin="0" aria-valuemax="100" '
+                        f'aria-valuenow="0"></canvas>'
+                        f'<div class="muted"><span data-time-for="{esc(label)}">'
+                        f'0:00 / --:--</span></div>')
+                content += (f'<audio controls preload="metadata" '
+                            f'data-side="{esc(label)}"'
+                            f'{" data-track-listen=1" if tracked else ""} '
+                            f'src="{esc(member["src"])}"></audio>')
                 if tracked:
                     secs = int(listen[label]["played_s"])
                     content += (f'<div class="muted">listened '
