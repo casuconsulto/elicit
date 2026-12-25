@@ -38,7 +38,12 @@ session json:
 
 item kinds: `pairwise` {prompt,a,b}, `verdict`/`choice`/`image-verdict`
 {prompt, options[], subject?, image_url?, images[] (member grid)}, `rating` {prompt,min,max},
-`note` {prompt}. payload fields beyond those round-trip untouched.
+`note` {prompt}, `audio-pair` {prompt, a_audio, b_audio} — two players
+labeled only a and b, answer a/b/neither/both plus a note; per-player
+listen time (played seconds, plays, furthest position) is tracked in
+the browser and saved with the response as
+`value.listen.{a,b}.{played_s,plays,max_pos_s}`. payload fields beyond
+those round-trip untouched.
 sealed data (a/b mappings, model names) never goes in — keep it with the
 creating agent and join on item_id when reading results.
 
@@ -49,6 +54,9 @@ bearer agent token, or oz session cookie. full spec: `docs/spec.md`.
 item images can live on the box under `media/` beside the db
 (outside the deploy dist, never in git) and are served at `/media/…`
 (image types only, traversal refused; memes, no separate gate).
+audio under `/media/…` (mp3/m4a/ogg) is gated behind the oz session
+cookie or agent bearer and served with http range support — private
+test material, never public.
 agents can also reach it through casu-mcp (`elicit_*` tools at
 mcp.casuconsulto.click/elicit), which holds the token server-side.
 

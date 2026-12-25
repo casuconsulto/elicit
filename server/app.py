@@ -21,7 +21,9 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-KINDS = {"pairwise", "verdict", "choice", "rating", "note", "image-verdict"}
+KINDS = {"pairwise", "verdict", "choice", "rating", "note", "image-verdict",
+         "audio-pair"}
+AUDIO_PAIR_CHOICES = ("a", "b", "neither", "both")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 CFG = {}
@@ -99,6 +101,13 @@ def create_session(c, body):
     for it in items:
         if it.get("kind") not in KINDS or not isinstance(it.get("payload"), dict):
             raise ValueError(f"bad item kind/payload: {it.get('kind')}")
+        if it["kind"] == "audio-pair":
+            p = it["payload"]
+            for field in ("a_audio", "b_audio"):
+                if not isinstance(p.get(field), str) or not p[field].strip():
+                    raise ValueError(f"audio-pair needs {field}")
+            if p.get("prompt") is not None and not isinstance(p["prompt"], str):
+                raise ValueError("audio-pair prompt must be text")
     if c.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
         raise ValueError("session exists")
     c.execute("INSERT INTO sessions VALUES (?,?,?,?,?,'open',?,?)",
@@ -132,11 +141,73 @@ def get_session(c, sid):
     return d
 
 
+def _clamp_num(x, hi):
+    """x as a float clamped to [0, hi]; non-numeric/bool/nan/inf become 0."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return 0.0
+    x = float(x)
+    if x != x or x in (float("inf"), float("-inf")):
+        return 0.0
+    return round(min(max(x, 0.0), hi), 3)
+
+
+def sanitize_listen(raw):
+    """listen dict {a|b: {played_s, plays, max_pos_s}} with every field clamped; junk becomes zeros."""
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for side in ("a", "b"):
+        s = raw.get(side) if isinstance(raw.get(side), dict) else {}
+        out[side] = {"played_s": _clamp_num(s.get("played_s"), 86400),
+                     "plays": int(_clamp_num(s.get("plays"), 10000)),
+                     "max_pos_s": _clamp_num(s.get("max_pos_s"), 86400)}
+    return out
+
+
+def parse_range(header, size):
+    """http byte range -> inclusive (start, end) clamped to size, or None to serve the whole file (absent/malformed/multi-range). raises ValueError when well-formed but unsatisfiable."""
+    if not header or "," in header:
+        return None
+    m = re.match(r"^bytes=(\d*)-(\d*)$", header.strip())
+    if not m or (not m.group(1) and not m.group(2)):
+        return None
+    if not m.group(1):  # suffix: last n bytes
+        n = int(m.group(2))
+        if n == 0 or size == 0:
+            raise ValueError("unsatisfiable range")
+        return (max(size - n, 0), size - 1)
+    start = int(m.group(1))
+    if start >= size:
+        raise ValueError("unsatisfiable range")
+    end = int(m.group(2)) if m.group(2) else size - 1
+    if end < start:
+        raise ValueError("unsatisfiable range")
+    return (start, min(end, size - 1))
+
+
+def merge_listen(prior, new):
+    """per-side per-field max of two sanitized listen dicts, so re-answering never loses listen data."""
+    return {side: {k: max(prior[side][k], new[side][k])
+                   for k in ("played_s", "plays", "max_pos_s")}
+            for side in ("a", "b")}
+
+
 def save_response(c, sid, item_id, value, note=""):
-    """upsert one item's response value+note and touch the session's updated_at. raises ValueError if the item is not in the session."""
-    if not c.execute("SELECT 1 FROM items WHERE id=? AND session_id=?",
-                     (item_id, sid)).fetchone():
+    """upsert one item's response value+note and touch the session's updated_at. raises ValueError if the item is not in the session, or an audio-pair choice is outside a/b/neither/both. audio-pair listen data is sanitized and merged (max) with any prior answer's, so re-tapping a choice without replaying keeps the totals."""
+    row = c.execute("SELECT kind FROM items WHERE id=? AND session_id=?",
+                    (item_id, sid)).fetchone()
+    if not row:
         raise ValueError("no such item")
+    if not isinstance(value, dict):
+        raise ValueError("value must be an object")
+    if row["kind"] == "audio-pair":
+        if value.get("choice") not in AUDIO_PAIR_CHOICES:
+            raise ValueError("audio-pair choice must be a, b, neither, or both")
+        prior = c.execute("SELECT value FROM responses WHERE item_id=?",
+                          (item_id,)).fetchone()
+        prior_listen = sanitize_listen(
+            json.loads(prior["value"]).get("listen") if prior else None)
+        value = {**value, "listen": merge_listen(
+            prior_listen, sanitize_listen(value.get("listen")))}
     c.execute("""INSERT INTO responses VALUES (?,?,?,?,?,?)
                  ON CONFLICT(item_id) DO UPDATE SET value=excluded.value,
                    note=excluded.note, updated_at=excluded.updated_at""",
@@ -213,6 +284,8 @@ align-items:center;justify-content:center;z-index:9;cursor:zoom-out}
 #zoom.open{display:flex}#zoom img{max-width:100vw;max-height:100vh;border-radius:0}
 .pill{position:fixed;right:10px;bottom:10px;background:var(--card);border:1px solid var(--line);
 border-radius:999px;padding:4px 12px;font-size:13px}
+.audio-side{margin:10px 0}.audio-side .side-label{font-weight:800;font-size:20px}
+audio{width:100%;min-height:52px;display:block;margin:4px 0}
 """
 
 JS = """
@@ -221,8 +294,52 @@ function markSelected(f,btn){
   const on=b===btn;b.classList.toggle('sel',on);
   b.setAttribute('aria-pressed',on?'true':'false');
   const m=b.querySelector('.mark');if(m)m.textContent=on?'✓ ':'';});}
+// audio-pair listen tracking: accumulate actually-played seconds per
+// player. timeupdate deltas are capped by wall-clock elapsed, so a
+// seek forward cannot inflate played time; hidden fields are seeded
+// with any prior answer's totals, so totals carry across page loads.
+const listenState=new Map();
+function listenFields(f,side){
+ const g=n=>f.querySelector('input[name=listen_'+side+'_'+n+']');
+ return{played_s:g('played_s'),plays:g('plays'),max_pos_s:g('max_pos_s')};}
+function writeListen(a){
+ const st=listenState.get(a);if(!st||!a.form)return;
+ const fd=listenFields(a.form,a.dataset.side);
+ if(fd.played_s)fd.played_s.value=st.played.toFixed(3);
+ if(fd.plays)fd.plays.value=st.plays;
+ if(fd.max_pos_s)fd.max_pos_s.value=st.maxPos.toFixed(3);}
+function flushListen(a){
+ const st=listenState.get(a);if(!st||!st.playing)return;
+ const wall=(performance.now()-st.lastWall)/1000;
+ const delta=a.currentTime-st.lastTime;
+ if(delta>0)st.played+=Math.min(delta,wall+0.25);
+ st.maxPos=Math.max(st.maxPos,a.currentTime);
+ st.lastTime=a.currentTime;st.lastWall=performance.now();
+ writeListen(a);}
+document.querySelectorAll('audio[data-side]').forEach(a=>{
+ const fd=a.form?listenFields(a.form,a.dataset.side):{};
+ const num=el=>{const v=parseFloat(el&&el.value);return isFinite(v)&&v>0?v:0};
+ listenState.set(a,{played:num(fd.played_s),plays:Math.round(num(fd.plays)),
+  maxPos:num(fd.max_pos_s),playing:false,seeking:false,lastTime:0,lastWall:0});
+ a.addEventListener('play',()=>{
+  const st=listenState.get(a);st.plays++;st.playing=true;
+  st.lastTime=a.currentTime;st.lastWall=performance.now();
+  const card=a.closest('.card');
+  if(card)card.querySelectorAll('audio[data-side]').forEach(o=>{
+   if(o!==a&&!o.paused)o.pause()});
+  writeListen(a);});
+ a.addEventListener('timeupdate',()=>{
+  const st=listenState.get(a);
+  if(st.playing&&!st.seeking)flushListen(a);});
+ a.addEventListener('seeking',()=>{listenState.get(a).seeking=true});
+ a.addEventListener('seeked',()=>{const st=listenState.get(a);
+  st.seeking=false;st.lastTime=a.currentTime;st.lastWall=performance.now();
+  st.maxPos=Math.max(st.maxPos,a.currentTime);writeListen(a);});
+ ['pause','ended'].forEach(ev=>a.addEventListener(ev,()=>{
+  flushListen(a);listenState.get(a).playing=false;writeListen(a);}));});
 document.querySelectorAll('form[data-ajax]').forEach(f=>{
  f.addEventListener('submit',async e=>{
+  f.querySelectorAll('audio[data-side]').forEach(flushListen);
   if(f.dataset.native)return;
   e.preventDefault();
   const btn=e.submitter;
@@ -320,7 +437,24 @@ def item_html(sess, item):
             out.append(f'<div class="reply"><b>reply {side}</b>\n{esc(p.get(side, ""))}</div>')
     form = [f'<form method="post" data-ajax action="/s/{esc(sess["id"])}/respond">',
             f'<input type="hidden" name="item_id" value="{esc(item["id"])}">']
-    if item["kind"] == "pairwise":
+    if item["kind"] == "audio-pair":
+        # players labeled only a/b — no titles, no other labeling.
+        # hidden listen fields carry any prior answer's totals so the
+        # js tracker accumulates on top instead of restarting at zero.
+        listen = sanitize_listen(cur.get("listen"))
+        for side in ("a", "b"):
+            form.append(
+                f'<div class="audio-side"><span class="side-label">{side}</span>'
+                f'<audio controls preload="metadata" data-side="{side}" '
+                f'src="{esc(p[side + "_audio"])}"></audio></div>')
+            for field in ("played_s", "plays", "max_pos_s"):
+                form.append(
+                    f'<input type="hidden" name="listen_{side}_{field}" '
+                    f'value="{esc(listen[side][field])}">')
+        for choice in AUDIO_PAIR_CHOICES:
+            form.append(choice_button("choice", choice, choice,
+                                      cur.get("choice") == choice))
+    elif item["kind"] == "pairwise":
         for side in ("a", "b"):
             form.append(choice_button("choice", side, f"prefer {side}",
                                       cur.get("choice") == side))
@@ -430,18 +564,48 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body(200, open(fp, "rb").read(), ctype, cache=cache)
             return self.send_json(404, {"error": "not found"})
         if path.startswith("/media/"):
-            base = os.path.abspath(env("MEDIA_DIR") or os.path.join(
+            base = os.path.realpath(env("MEDIA_DIR") or os.path.join(
                 os.path.dirname(os.path.abspath(CFG["db"])), "media"))
-            fp = os.path.abspath(os.path.join(base, path[len("/media/"):]))
+            fp = os.path.realpath(os.path.join(
+                base, urllib.parse.unquote(path[len("/media/"):])))
+            ext = fp.rsplit(".", 1)[-1].lower()
             ctype = {"jpg": "image/jpeg", "jpeg": "image/jpeg",
                      "png": "image/png", "webp": "image/webp",
-                     "gif": "image/gif"}.get(fp.rsplit(".", 1)[-1].lower())
-            if ctype and fp.startswith(base + os.sep) and os.path.isfile(fp):
-                # thumbs are content-addressed; caching them keeps the
-                # browser from re-requesting hundreds per page load
-                return self.send_body(200, open(fp, "rb").read(), ctype,
-                                      cache="public, max-age=604800, immutable")
-            return self.send_json(404, {"error": "not found"})
+                     "gif": "image/gif", "mp3": "audio/mpeg",
+                     "m4a": "audio/mp4", "ogg": "audio/ogg"}.get(ext)
+            if not (ctype and fp.startswith(base + os.sep)
+                    and os.path.isfile(fp)):
+                return self.send_json(404, {"error": "not found"})
+            if ext in ("mp3", "m4a", "ogg"):
+                # audio is private-test material (copyrighted human +
+                # suno tracks): oz cookie or agent bearer only, never
+                # public. range requests for ios safari seeking.
+                if not auth_configured() or not self.authed():
+                    return self.send_json(401, {"error": "auth required"})
+                size = os.path.getsize(fp)
+                try:
+                    rng = parse_range(self.headers.get("range"), size)
+                except ValueError:
+                    return self.send_body(
+                        416, "", "text/plain",
+                        extra={"content-range": f"bytes */{size}",
+                               "accept-ranges": "bytes"})
+                with open(fp, "rb") as fh:
+                    if rng:
+                        fh.seek(rng[0])
+                        data = fh.read(rng[1] - rng[0] + 1)
+                    else:
+                        data = fh.read()
+                extra = {"accept-ranges": "bytes"}
+                if rng:
+                    extra["content-range"] = f"bytes {rng[0]}-{rng[1]}/{size}"
+                return self.send_body(206 if rng else 200, data, ctype,
+                                      extra=extra,
+                                      cache="private, max-age=3600")
+            # thumbs are content-addressed; caching them keeps the
+            # browser from re-requesting hundreds per page load
+            return self.send_body(200, open(fp, "rb").read(), ctype,
+                                  cache="public, max-age=604800, immutable")
         if not auth_configured():
             return self.send_json(503, {"error": "auth unconfigured"})
         who = self.authed()
@@ -570,6 +734,18 @@ class Handler(BaseHTTPRequestHandler):
                         value["choice"] = form["choice"][0]
                     if form.get("rating"):
                         value["rating"] = int(form["rating"][0])
+                    listen = {}
+                    for side in ("a", "b"):
+                        fields = {}
+                        for field in ("played_s", "plays", "max_pos_s"):
+                            raw = form.get(f"listen_{side}_{field}", [""])[0]
+                            try:
+                                fields[field] = float(raw)
+                            except ValueError:
+                                fields[field] = 0
+                        listen[side] = fields
+                    if any(any(v for v in s.values()) for s in listen.values()):
+                        value["listen"] = listen
                     kind_row = c.execute(
                         "SELECT kind FROM items WHERE id=? AND session_id=?",
                         (form["item_id"][0], sid)).fetchone()

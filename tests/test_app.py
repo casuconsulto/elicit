@@ -34,9 +34,10 @@ class ElicitTest(unittest.TestCase):
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 
-    def req(self, method, path, body=None, token=None, cookie=None, form=None):
+    def req(self, method, path, body=None, token=None, cookie=None, form=None,
+            headers=None):
         data = None
-        headers = {}
+        headers = dict(headers or {})
         if body is not None:
             data = json.dumps(body).encode()
             headers["content-type"] = "application/json"
@@ -233,6 +234,163 @@ class ElicitTest(unittest.TestCase):
         code, _, headers = self.req("GET", "/media/reaction-families/aa/a.jpg")
         self.assertEqual(code, 200)
         self.assertIn("immutable", headers["cache-control"])
+
+    def test_audio_pair_kind_and_listen(self):
+        # payload validation: both audio fields required, text only
+        for bad in ({"prompt": "which one sounds like ai?"},
+                    {"prompt": "q", "a_audio": "/media/x/q01-a.mp3"},
+                    {"prompt": "q", "a_audio": 3, "b_audio": "/media/x/q01-b.mp3"},
+                    {"prompt": "q", "a_audio": " ", "b_audio": "/media/x/q01-b.mp3"}):
+            self.assertEqual(self.req(
+                "POST", "/api/sessions", token="test-agent-token",
+                body={"id": "t-audio-bad", "title": "x", "items": [
+                    {"kind": "audio-pair", "payload": bad}]})[0], 400, bad)
+        code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token", body={
+            "id": "t-audio", "title": "ai radar", "items": [
+                {"kind": "audio-pair", "payload": {
+                    "prompt": "which one sounds like ai?",
+                    "a_audio": "/media/ai-radar/q01-a.mp3",
+                    "b_audio": "/media/ai-radar/q01-b.mp3"}},
+                {"kind": "audio-pair", "payload": {
+                    "prompt": "which one sounds like ai?",
+                    "a_audio": "/media/ai-radar/q02-a.mp3",
+                    "b_audio": "/media/ai-radar/q02-b.mp3"}}]})
+        self.assertEqual(code, 201, body)
+        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
+        cookie = headers["set-cookie"].split(";")[0]
+        for view in ("/s/t-audio", "/s/t-audio/one"):
+            code, body, _ = self.req("GET", view, cookie=cookie)
+            self.assertEqual(code, 200)
+            self.assertIn('data-side="a"', body)
+            self.assertIn('data-side="b"', body)
+            self.assertIn(">a</span>", body)
+            self.assertIn(">b</span>", body)
+            for choice in ("a", "b", "neither", "both"):
+                self.assertIn(f'name="choice" value="{choice}"', body)
+            self.assertIn('name="note"', body)
+            # no titles/labels beyond a and b on the players
+            self.assertNotIn("q01-a.mp3\" title", body)
+            self.assertNotIn("<title>", body.split("q01-a.mp3")[0][-200:])
+        # choice set enforced server-side, api and form
+        self.assertEqual(self.req(
+            "POST", "/api/sessions/t-audio/responses", token="test-agent-token",
+            body={"item_id": "t-audio-1", "value": {"choice": "prefer-a"}})[0], 400)
+        self.assertEqual(self.req(
+            "POST", "/s/t-audio/respond", cookie=cookie,
+            form="item_id=t-audio-1&choice=maybe")[0], 400)
+        # no-js form answer: listen absent -> stored as zeros
+        self.assertEqual(self.req(
+            "POST", "/s/t-audio/respond", cookie=cookie,
+            form="item_id=t-audio-2&choice=neither&note=both+human+to+me")[0], 303)
+        # js-shaped answer with listen totals, junk clamped
+        code, body, _ = self.req(
+            "POST", "/s/t-audio/respond", cookie=cookie,
+            form="item_id=t-audio-1&choice=both&note=x"
+                 "&listen_a_played_s=42.5&listen_a_plays=2&listen_a_max_pos_s=60"
+                 "&listen_b_played_s=999999&listen_b_plays=-3&listen_b_max_pos_s=12.25")
+        self.assertEqual(code, 303)
+        code, body, _ = self.req("GET", "/api/sessions/t-audio/results",
+                                 token="test-agent-token")
+        res = json.loads(body)
+        v1, v2 = res["verdicts"][0]["value"], res["verdicts"][1]["value"]
+        self.assertEqual(v1["choice"], "both")
+        self.assertEqual(v1["listen"]["a"],
+                         {"played_s": 42.5, "plays": 2, "max_pos_s": 60.0})
+        self.assertEqual(v1["listen"]["b"]["played_s"], 86400)  # clamped
+        self.assertEqual(v1["listen"]["b"]["plays"], 0)         # clamped
+        self.assertEqual(v2["choice"], "neither")
+        self.assertEqual(v2["listen"]["a"]["played_s"], 0)
+        # re-tap a different choice without replaying: listen survives
+        self.assertEqual(self.req(
+            "POST", "/s/t-audio/respond", cookie=cookie,
+            form="item_id=t-audio-1&choice=a&note=y")[0], 303)
+        # api re-answer with smaller listen: merged max, never shrinks
+        self.assertEqual(self.req(
+            "POST", "/api/sessions/t-audio/responses", token="test-agent-token",
+            body={"item_id": "t-audio-1", "value": {
+                "choice": "b",
+                "listen": {"a": {"played_s": 50, "plays": 1, "max_pos_s": 55},
+                           "b": {"played_s": "junk", "plays": True}}}})[0], 200)
+        code, body, _ = self.req("GET", "/api/sessions/t-audio/results",
+                                 token="test-agent-token")
+        v1 = json.loads(body)["verdicts"][0]["value"]
+        self.assertEqual(v1["choice"], "b")
+        self.assertEqual(v1["listen"]["a"],
+                         {"played_s": 50.0, "plays": 2, "max_pos_s": 60.0})
+        self.assertEqual(v1["listen"]["b"]["max_pos_s"], 12.25)
+        # saved state marked non-color-only; hidden fields carry totals
+        code, body, _ = self.req("GET", "/s/t-audio", cookie=cookie)
+        self.assertRegex(body, r'class="sel" name="choice" value="b" '
+                               r'aria-pressed="true"')
+        self.assertIn('name="listen_a_played_s" value="50.0"', body)
+        # tracker js present: seek cannot inflate (wall-clock cap)
+        self.assertIn("Math.min(delta,wall+0.25)", body)
+        self.assertIn("audio[data-side]", body)
+
+    def test_audio_media_gated_and_range(self):
+        media = os.path.join(self.tmp, "media", "ai-radar")
+        os.makedirs(media, exist_ok=True)
+        payload = b"0123456789" * 10  # 100 bytes
+        open(os.path.join(media, "q01-a.mp3"), "wb").write(payload)
+        open(os.path.join(media, "q01-b.m4a"), "wb").write(payload)
+        # unauth audio refused; images keep public behavior
+        self.assertEqual(self.req("GET", "/media/ai-radar/q01-a.mp3")[0], 401)
+        self.assertEqual(self.req("GET", "/media/ai-radar/q01-b.m4a")[0], 401)
+        # agent bearer: full + range shapes
+        code, body, headers = self.req("GET", "/media/ai-radar/q01-a.mp3",
+                                       token="test-agent-token")
+        self.assertEqual((code, len(body)), (200, 100))
+        self.assertEqual(headers["content-type"], "audio/mpeg")
+        self.assertEqual(headers["accept-ranges"], "bytes")
+        self.assertIn("private", headers["cache-control"])
+        code, body, headers = self.req(
+            "GET", "/media/ai-radar/q01-a.mp3", token="test-agent-token",
+            headers={"range": "bytes=10-19"})
+        self.assertEqual(code, 206)
+        self.assertEqual(body, "0123456789")
+        self.assertEqual(headers["content-range"], "bytes 10-19/100")
+        self.assertEqual(headers["content-length"], "10")
+        code, body, headers = self.req(
+            "GET", "/media/ai-radar/q01-a.mp3", token="test-agent-token",
+            headers={"range": "bytes=90-"})
+        self.assertEqual((code, len(body)), (206, 10))
+        self.assertEqual(headers["content-range"], "bytes 90-99/100")
+        code, body, headers = self.req(
+            "GET", "/media/ai-radar/q01-a.mp3", token="test-agent-token",
+            headers={"range": "bytes=-5"})
+        self.assertEqual((code, body), (206, "56789"))
+        self.assertEqual(headers["content-range"], "bytes 95-99/100")
+        # end past eof clamps; unsatisfiable -> 416 with */size
+        code, body, headers = self.req(
+            "GET", "/media/ai-radar/q01-a.mp3", token="test-agent-token",
+            headers={"range": "bytes=95-9999"})
+        self.assertEqual((code, len(body)), (206, 5))
+        self.assertEqual(headers["content-range"], "bytes 95-99/100")
+        code, _, headers = self.req(
+            "GET", "/media/ai-radar/q01-a.mp3", token="test-agent-token",
+            headers={"range": "bytes=100-"})
+        self.assertEqual(code, 416)
+        self.assertEqual(headers["content-range"], "bytes */100")
+        # oz cookie works too; traversal still refused, even encoded
+        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
+        cookie = headers["set-cookie"].split(";")[0]
+        self.assertEqual(self.req("GET", "/media/ai-radar/q01-a.mp3",
+                                  cookie=cookie)[0], 200)
+        self.assertEqual(self.req("GET", "/media/../t.db",
+                                  token="test-agent-token")[0], 404)
+        self.assertEqual(self.req("GET", "/media/%2e%2e/t.db",
+                                  token="test-agent-token")[0], 404)
+        self.assertEqual(self.req("GET", "/media/ai-radar/q01-a.txt",
+                                  token="test-agent-token")[0], 404)
+        # range math unit-level
+        self.assertIsNone(app.parse_range(None, 100))
+        self.assertIsNone(app.parse_range("bytes=0-1,5-6", 100))
+        self.assertIsNone(app.parse_range("nonsense", 100))
+        self.assertEqual(app.parse_range("bytes=-200", 100), (0, 99))
+        with self.assertRaises(ValueError):
+            app.parse_range("bytes=50-40", 100)
+        with self.assertRaises(ValueError):
+            app.parse_range("bytes=-0", 100)
 
 
 if __name__ == "__main__":

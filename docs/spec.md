@@ -31,12 +31,22 @@ oz says "done" in chat; the agent GETs results. no files change hands.
   kinds: pairwise {prompt, a, b, a_label?, b_label?},
   verdict {prompt, subject?, options[] default right/wrong/other},
   choice {prompt, options[]}, rating {prompt, min, max},
-  note {prompt}, image-verdict {prompt, image_url?|images[] grid, options[]}.
+  note {prompt}, image-verdict {prompt, image_url?|images[] grid, options[]},
+  audio-pair {prompt, a_audio, b_audio} (media paths/urls; players
+  labeled only a and b, no titles or other labeling; answer
+  a|b|neither|both — neither/both are valid perception data even when
+  the pair's sealed truth is one of each).
   payload is opaque beyond the fields the renderer reads; unknown fields
   round-trip. sealed data (a/b mappings, model names) never enters the
   service — it stays with the creating agent.
 - response: item_id (unique — re-answering replaces), value (json:
   {choice} | {rating} | {note} combos), note, created_at, updated_at.
+  audio-pair value: {choice, listen:{a:{played_s,plays,max_pos_s},
+  b:{...}}} — played seconds accumulate actual playback in the browser
+  (seeking cannot inflate them), totals carry across page loads via
+  hidden fields seeded from the prior answer, and the server clamps
+  and merges (per-field max) so re-answering without replaying never
+  loses listen data. no-js answers store zero listen.
   partial saves are the norm; progress = answered/total.
 
 ## api (bearer agent token, or oz session cookie)
@@ -65,6 +75,11 @@ session list -> list view (all items) or one-by-one (next unanswered).
   kb/auth.md); passcode is the bootstrap/fallback meanwhile.
 - agent api: bearer token from ~/.config/elicit/agent-token, assembled
   into the box .env by the driver (env_files), never in git/chat/logs.
+- media: images under /media/… ungated (memes, oz dec 22); audio
+  (mp3/m4a/ogg) gated behind oz session cookie or agent bearer, http
+  range (206/content-range) for ios safari, private cache only —
+  copyrighted/private test audio is never public. traversal refused
+  for both.
 - fails closed: unconfigured auth = 503, never a placeholder secret.
 
 ## storage / deploy
