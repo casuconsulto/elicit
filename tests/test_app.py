@@ -510,6 +510,71 @@ class ElicitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             app.parse_range("bytes=-0", 100)
 
+    def test_tuple_record_code_engagement(self):
+        for bad in ({"prompt": "q", "type": "record",
+                     "members": [{"record": {"a": 1}}, {"text": "x"}]},
+                    {"prompt": "q", "type": "code",
+                     "members": [{"code": "x=1"}, {}]},
+                    {"prompt": "q", "type": "code", "track_engagement": "yes",
+                     "members": [{"code": "x"}, {"diff": "+y"}]}):
+            self.assertEqual(self.req(
+                "POST", "/api/sessions", token="test-agent-token",
+                body={"id": "t-rc-bad", "title": "x", "items": [
+                    {"kind": "tuple", "payload": bad}]})[0], 400, bad)
+        long_text = "word " * 200
+        code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token", body={
+            "id": "t-rc", "title": "rc", "items": [
+                {"kind": "tuple", "payload": {
+                    "prompt": "which record is real?", "type": "record",
+                    "track_engagement": True,
+                    "members": [{"record": {"name": "alpha", "score": 3,
+                                            "meta": {"src": "x"}}},
+                                {"record": {"name": "beta", "score": 9}}]}},
+                {"kind": "tuple", "payload": {
+                    "prompt": "which diff is safe?", "type": "code",
+                    "members": [{"diff": "-old\n+new", "path": "a.py"},
+                                {"code": "x = 1", "lang": "python"}]}},
+                {"kind": "tuple", "payload": {
+                    "prompt": "which reads human?", "type": "text",
+                    "track_engagement": True,
+                    "members": [{"text": long_text}, {"text": "short"}]}}]})
+        self.assertEqual(code, 201, body)
+        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
+        cookie = headers["set-cookie"].split(";")[0]
+        code, body, _ = self.req("GET", "/s/t-rc", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("<dt>name</dt><dd>alpha</dd>", body)
+        self.assertIn("expand meta", body)
+        self.assertIn('<span class="del">-old</span>', body)
+        self.assertIn('<span class="add">+new</span>', body)
+        self.assertIn("expand full text", body)
+        self.assertIn('data-engage="a"', body)
+        self.assertIn('data-viewed-for="a">0:00<', body)
+        # engagement stored clamped, merged by max, stripped when untracked
+        self.assertEqual(self.req(
+            "POST", "/s/t-rc/respond", cookie=cookie,
+            form="item_id=t-rc-1&selected=a&engage_a_dwell_s=12.5"
+                 "&engage_a_expands=2&engage_a_max_frac=1.7"
+                 "&engage_b_dwell_s=-5")[0], 303)
+        self.assertEqual(self.req(
+            "POST", "/api/sessions/t-rc/responses", token="test-agent-token",
+            body={"item_id": "t-rc-1", "value": {
+                "selected": ["b"],
+                "engagement": {"a": {"dwell_s": 3, "expands": 5,
+                                     "max_frac": 0.5}}}})[0], 200)
+        self.assertEqual(self.req(
+            "POST", "/api/sessions/t-rc/responses", token="test-agent-token",
+            body={"item_id": "t-rc-2", "value": {
+                "selected": ["a"],
+                "engagement": {"a": {"dwell_s": 99}}}})[0], 200)
+        code, body, _ = self.req("GET", "/api/sessions/t-rc/results",
+                                 token="test-agent-token")
+        v = [x["value"] for x in json.loads(body)["verdicts"]]
+        self.assertEqual(v[0]["engagement"]["a"],
+                         {"dwell_s": 12.5, "expands": 5, "max_frac": 1.0})
+        self.assertEqual(v[0]["engagement"]["b"]["dwell_s"], 0)
+        self.assertNotIn("engagement", v[1])
+
 
 if __name__ == "__main__":
     unittest.main()

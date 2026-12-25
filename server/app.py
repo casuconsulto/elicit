@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KINDS = {"pairwise", "verdict", "choice", "rating", "note", "image-verdict",
          "tuple"}
-TUPLE_TYPES = {"audio", "image", "text"}
+TUPLE_TYPES = {"audio", "image", "text", "record", "code"}
 MEMBER_LABEL = re.compile(r"^[a-z0-9][a-z0-9-]{0,15}$")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
@@ -128,17 +128,30 @@ def create_session(c, body):
                 raise ValueError("tuple needs at least 2 members")
             if p.get("prompt") is not None and not isinstance(p["prompt"], str):
                 raise ValueError("tuple prompt must be text")
-            if "track_listen" in p and not isinstance(p["track_listen"], bool):
-                raise ValueError("tuple track_listen must be true or false")
+            for flag in ("track_listen", "track_engagement"):
+                if flag in p and not isinstance(p[flag], bool):
+                    raise ValueError(f"tuple {flag} must be true or false")
             labels = tuple_labels(p)
             if len(set(labels)) != len(labels):
                 raise ValueError("tuple member labels must be unique")
             for m, label in zip(members, labels):
                 if not isinstance(m, dict) or not MEMBER_LABEL.match(label):
                     raise ValueError("bad tuple member/label")
-                field = "text" if p["type"] == "text" else "src"
-                if not isinstance(m.get(field), str) or not m[field].strip():
-                    raise ValueError(f"tuple {p['type']} member needs {field}")
+                if p["type"] == "record":
+                    if not isinstance(m.get("record"), dict):
+                        raise ValueError("tuple record member needs record object")
+                elif p["type"] == "code":
+                    if not ((isinstance(m.get("code"), str) and m["code"].strip())
+                            or (isinstance(m.get("diff"), str)
+                                and m["diff"].strip())):
+                        raise ValueError("tuple code member needs code or diff")
+                    for opt in ("lang", "path"):
+                        if opt in m and not isinstance(m[opt], str):
+                            raise ValueError(f"tuple code member {opt} must be text")
+                else:
+                    field = "text" if p["type"] == "text" else "src"
+                    if not isinstance(m.get(field), str) or not m[field].strip():
+                        raise ValueError(f"tuple {p['type']} member needs {field}")
                 if "peaks" in m:
                     peaks = m["peaks"]
                     if (p["type"] != "audio" or not isinstance(peaks, list)
@@ -233,6 +246,25 @@ def merge_listen(prior, new, labels):
             for label in labels}
 
 
+def sanitize_engagement(raw, labels):
+    """engagement dict {label: {dwell_s, expands, max_frac}} clamped; junk zeros. general opt-in shape for non-audio tuple types (audio keeps listen)."""
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for label in labels:
+        e = raw.get(label) if isinstance(raw.get(label), dict) else {}
+        out[label] = {"dwell_s": _clamp_num(e.get("dwell_s"), 86400),
+                      "expands": int(_clamp_num(e.get("expands"), 10000)),
+                      "max_frac": _clamp_num(e.get("max_frac"), 1)}
+    return out
+
+
+def merge_engagement(prior, new, labels):
+    """per-label per-field max, re-answering never loses engagement."""
+    return {label: {k: max(prior[label][k], new[label][k])
+                    for k in ("dwell_s", "expands", "max_frac")}
+            for label in labels}
+
+
 def save_response(c, sid, item_id, value, note=""):
     """upsert one item's response value+note and touch the session's updated_at. raises ValueError if the item is not in the session, or a tuple selected list names a non-member. tuple answers are subset selection ({selected: [labels]}, empty = neither, a real answer); audio tuple listen data is sanitized and merged (max) with any prior answer's, so re-answering without replaying keeps the totals."""
     row = c.execute("SELECT kind, payload FROM items WHERE id=? AND session_id=?",
@@ -261,6 +293,17 @@ def save_response(c, sid, item_id, value, note=""):
                 labels)
         else:
             value.pop("listen", None)
+        if payload.get("track_engagement"):
+            prior = c.execute("SELECT value FROM responses WHERE item_id=?",
+                              (item_id,)).fetchone()
+            prior_eng = sanitize_engagement(
+                json.loads(prior["value"]).get("engagement") if prior else None,
+                labels)
+            value["engagement"] = merge_engagement(
+                prior_eng, sanitize_engagement(value.get("engagement"), labels),
+                labels)
+        else:
+            value.pop("engagement", None)
     c.execute("""INSERT INTO responses VALUES (?,?,?,?,?,?)
                  ON CONFLICT(item_id) DO UPDATE SET value=excluded.value,
                    note=excluded.note, updated_at=excluded.updated_at""",
@@ -346,6 +389,12 @@ audio{width:100%;min-height:52px;display:block;margin:4px 0}
 canvas.wave{width:100%;height:64px;display:block;margin:4px 0;cursor:pointer;
 border:1px solid var(--line);border-radius:8px;touch-action:manipulation}
 canvas.wave:focus{outline:3px solid var(--acc);outline-offset:2px}
+pre.code{white-space:pre-wrap;word-break:break-word;border:1px solid var(--line);
+border-radius:8px;padding:10px;margin:8px 0;font-size:14px;overflow-x:auto}
+pre.code .add{font-weight:700}pre.code .del{opacity:.65;text-decoration:line-through}
+dl.record{margin:8px 0}dl.record dt{font-weight:700;opacity:.75;font-size:13px}
+dl.record dd{margin:0 0 8px;white-space:pre-wrap;word-break:break-word}
+details.member-more summary{min-height:52px;display:flex;align-items:center;cursor:pointer;font-weight:700}
 """
 
 JS = """
@@ -467,6 +516,35 @@ document.querySelectorAll('canvas.wave').forEach(cv=>{
   if(e.key==='ArrowRight'){a.currentTime=Math.min(a.duration,a.currentTime+5);e.preventDefault();}
   if(e.key==='ArrowLeft'){a.currentTime=Math.max(0,a.currentTime-5);e.preventDefault();}});
  draw();});
+// general engagement (opt-in track_engagement): dwell while member
+// visible, expand count, max visible fraction. shown in ui, never
+// invisible; hidden fields seeded from prior answer.
+const engState=new Map();
+document.querySelectorAll('.member[data-engage]').forEach(el=>{
+ const label=el.dataset.engage,f=el.closest('form');
+ const g=n=>f.querySelector('input[name=engage_'+label+'_'+n+']');
+ const num=n=>{const v=parseFloat(g(n)&&g(n).value);return isFinite(v)&&v>0?v:0};
+ const st={dwell:num('dwell_s'),expands:Math.round(num('expands')),
+  maxFrac:num('max_frac'),visible:false,last:performance.now()};
+ engState.set(el,st);
+ const write=()=>{if(g('dwell_s'))g('dwell_s').value=st.dwell.toFixed(3);
+  if(g('expands'))g('expands').value=st.expands;
+  if(g('max_frac'))g('max_frac').value=st.maxFrac.toFixed(3);
+  const shown=el.querySelector('[data-viewed-for="'+label+'"]');
+  if(shown){const s=Math.floor(st.dwell);
+   shown.textContent=Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}};
+ st.write=write;
+ el.querySelectorAll('details').forEach(d=>d.addEventListener('toggle',()=>{
+  if(d.open){st.expands++;write();}}));
+ new IntersectionObserver(es=>{es.forEach(e=>{
+  const now=performance.now();
+  if(st.visible)st.dwell+=(now-st.last)/1000;
+  st.last=now;st.visible=e.isIntersecting;
+  st.maxFrac=Math.max(st.maxFrac,e.intersectionRatio);write();});},
+  {threshold:[0,.25,.5,.75,1]}).observe(el);
+ setInterval(()=>{if(st.visible&&!document.hidden){
+  const now=performance.now();st.dwell+=(now-st.last)/1000;st.last=now;write();}},1000);
+ write();});
 document.querySelectorAll('form[data-ajax]').forEach(f=>{
  f.addEventListener('submit',async e=>{
   f.querySelectorAll('audio[data-track-listen]').forEach(flushListen);
@@ -548,6 +626,51 @@ def choice_button(name, value, label, selected):
             f'{mark}</span>{esc(label)}</button>')
 
 
+def record_html(value, depth=0):
+    """structured record as definition rows; nested objects/lists expand via details. text fallback is the rendering itself."""
+    if isinstance(value, dict):
+        rows = []
+        for k, v in value.items():
+            if isinstance(v, (dict, list)) and depth < 4:
+                rows.append(f'<dt>{esc(k)}</dt><dd><details class="member-more">'
+                            f'<summary>expand {esc(k)}</summary>'
+                            f'{record_html(v, depth + 1)}</details></dd>')
+            else:
+                rows.append(f'<dt>{esc(k)}</dt><dd>{esc(v)}</dd>')
+        return f'<dl class="record">{"".join(rows)}</dl>' if rows else \
+            '<div class="reply">(empty record)</div>'
+    if isinstance(value, list):
+        return "".join(record_html(v, depth + 1) if isinstance(v, (dict, list))
+                       else f'<div class="reply">{esc(v)}</div>' for v in value) \
+            or '<div class="reply">(empty list)</div>'
+    return f'<div class="reply">{esc(value)}</div>'
+
+
+def code_html(member):
+    """code or diff member: pre block, diff lines marked +/- in text (never color alone), optional path/lang."""
+    meta = " · ".join(esc(member[k]) for k in ("path", "lang") if member.get(k))
+    head = f'<div class="muted">{meta}</div>' if meta else ""
+    if member.get("diff"):
+        lines = []
+        for line in member["diff"].splitlines():
+            cls = "add" if line.startswith("+") and not line.startswith("+++") else \
+                "del" if line.startswith("-") and not line.startswith("---") else ""
+            lines.append(f'<span class="{cls}">{esc(line)}</span>' if cls
+                         else esc(line))
+        return head + f'<pre class="code">{"\n".join(lines)}</pre>'
+    return head + f'<pre class="code">{esc(member["code"])}</pre>'
+
+
+def text_html(text):
+    """text member; long text shows head + expandable rest (no-js details)."""
+    if len(text) <= 600:
+        return f'<div class="reply">{esc(text)}</div>'
+    return (f'<div class="reply">{esc(text[:600])}…</div>'
+            f'<details class="member-more"><summary>expand full text '
+            f'({len(text)} chars)</summary>'
+            f'<div class="reply">{esc(text)}</div></details>')
+
+
 def item_html(sess, item):
     """render one item card: prompt, kind-specific subject/images, and its respond form with saved state."""
     p, resp = item["payload"], item["response"]
@@ -584,7 +707,9 @@ def item_html(sess, item):
         # audio tuple); absent/false tracks and submits nothing. when
         # on, listened time is shown in the ui — never invisible.
         tracked = p["type"] == "audio" and bool(p.get("track_listen"))
+        engaged = bool(p.get("track_engagement"))
         listen = sanitize_listen(cur.get("listen"), labels)
+        engagement = sanitize_engagement(cur.get("engagement"), labels)
         for member, label in zip(p["members"], labels):
             on = label in selected
             if p["type"] == "audio":
@@ -616,15 +741,30 @@ def item_html(sess, item):
             elif p["type"] == "image":
                 content = (f'<a class="zoom" href="{esc(member["src"])}">'
                            f'<img src="{esc(member["src"])}" loading="lazy" '
-                           f'alt="{esc(label)}"></a>')
+                           f'alt="{esc(member.get("alt") or label)}"></a>')
+            elif p["type"] == "record":
+                content = record_html(member["record"])
+            elif p["type"] == "code":
+                content = code_html(member)
             else:
-                content = f'<div class="reply">{esc(member["text"])}</div>'
+                content = text_html(member["text"])
+            if engaged:
+                secs = int(engagement[label]["dwell_s"])
+                content += (f'<div class="muted">viewed '
+                            f'<span data-viewed-for="{esc(label)}">'
+                            f'{secs // 60}:{secs % 60:02d}</span></div>')
             form.append(
-                f'<div class="member{" sel" if on else ""}">'
+                f'<div class="member{" sel" if on else ""}"'
+                f'{" data-engage=" + chr(34) + esc(label) + chr(34) if engaged else ""}>'
                 f'<label class="member-toggle">'
                 f'<input type="checkbox" name="selected" value="{esc(label)}"'
                 f'{" checked" if on else ""}> {esc(label)}</label>'
                 f'{content}</div>')
+            if engaged:
+                for field in ("dwell_s", "expands", "max_frac"):
+                    form.append(
+                        f'<input type="hidden" name="engage_{esc(label)}_{field}" '
+                        f'value="{esc(engagement[label][field])}">')
             if tracked:
                 for field in ("played_s", "plays", "max_pos_s"):
                     form.append(
@@ -946,6 +1086,21 @@ class Handler(BaseHTTPRequestHandler):
                             if any(any(v for v in s.values())
                                    for s in listen.values()):
                                 value["listen"] = listen
+                        if payload.get("track_engagement"):
+                            engagement = {}
+                            for label in labels:
+                                fields = {}
+                                for field in ("dwell_s", "expands", "max_frac"):
+                                    raw_v = form.get(
+                                        f"engage_{label}_{field}", [""])[0]
+                                    try:
+                                        fields[field] = float(raw_v)
+                                    except ValueError:
+                                        fields[field] = 0
+                                engagement[label] = fields
+                            if any(any(v for v in s.values())
+                                   for s in engagement.values()):
+                                value["engagement"] = engagement
                     if kind_row and kind_row["kind"] != "note" and not value:
                         return self.send_json(400, {"error": "choice required"})
                     save_response(c, sid, form["item_id"][0], value,

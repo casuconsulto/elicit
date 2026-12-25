@@ -39,8 +39,8 @@ session json:
 item kinds: `pairwise` {prompt,a,b}, `verdict`/`choice`/`image-verdict`
 {prompt, options[], subject?, image_url?, images[] (member grid)}, `rating` {prompt,min,max},
 `note` {prompt}, `tuple` {prompt, type, members[]} — a generalized
-x-tuple of one data type (`audio`/`image`/`text`; members
-{src|text, label?}, labels default a/b/c/… by position, no other
+x-tuple of one data type (`audio`/`image`/`text`/`record`/`code`;
+members {src|text|record|code|diff, label?, alt?, lang?, path?}, labels default a/b/c/… by position, no other
 labeling). answer is subset selection — which members match the
 prompt — saved as `value.selected` (empty list = neither, a real
 answer; all members = both/all), plus a note. audio tuples can opt
@@ -51,7 +51,12 @@ per-member played seconds/plays/furthest position, saved as
 carry `peaks` (normalized amplitudes, `tools/peaks.py <file>` computes
 them): the player renders a waveform that fills along progress with a
 playhead, furthest-listened tick, and time readout; tap seeks. no
-peaks = plain player.
+peaks = plain player. any tuple can opt in to general engagement
+with payload `track_engagement: true`: per-member dwell/expands/max
+visible fraction saved as `value.engagement.<label>`, shown in ui,
+server clamps/merges. record members render key/value rows (nested
+expands); code members render code or diff (+/- in text); long text
+heads + expands. pattern-grid/theme/video are named debt in spec.
 payload fields beyond those round-trip untouched.
 sealed data (a/b mappings, model names) never goes in — keep it with the
 creating agent and join on item_id when reading results.

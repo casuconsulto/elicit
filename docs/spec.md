@@ -32,7 +32,7 @@ oz says "done" in chat; the agent GETs results. no files change hands.
   verdict {prompt, subject?, options[] default right/wrong/other},
   choice {prompt, options[]}, rating {prompt, min, max},
   note {prompt}, image-verdict {prompt, image_url?|images[] grid, options[]},
-  tuple {prompt, type: audio|image|text, members: [{src|text, label?}]}
+  tuple {prompt, type: audio|image|text|record|code, members: [{label?, src|text|record|code|diff, alt?, lang?, path?, peaks?}]}
   — generalized x-tuple of one data type (oz dec 24: generalize the
   tuple, add audio as a supported type; a future type is a new member
   renderer, not a new kind). labels default a/b/c/… by position, no
@@ -57,7 +57,13 @@ oz says "done" in chat; the agent GETs results. no files change hands.
   loads via hidden fields seeded from the prior answer, and the
   server clamps and merges (per-field max) so re-answering without
   replaying never loses listen data. no-js answers store zero
-  listen. other member types carry no engagement data.
+  listen. any tuple may opt in to general engagement with payload
+  track_engagement: true: engagement:{<label>:{dwell_s,expands,
+  max_frac}}, shown in ui, server clamps/merges by max; absent/false
+  tracks nothing. record = key/value rows, nested expands; code =
+  code/diff pre block, +/- in text never color alone; long text
+  head + expand. every type has a text fallback rendering.
+  pattern-grid/theme/video named debt (specs/elicit.md inventory).
   audio members may carry peaks (2-400 normalized amplitudes,
   tools/peaks.py computes them via ffmpeg): waveform bars fill/darken
   along progress with a playhead marker, furthest-listened tick
