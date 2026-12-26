@@ -36,33 +36,46 @@ session json:
             "payload": {"prompt": "who are you?", "a": "...", "b": "..."}}]}
 ```
 
-item kinds: `pairwise` {prompt,a,b}, `verdict`/`choice`/`image-verdict`
-{prompt, options[], subject?, image_url?, images[] (member grid)}, `rating` {prompt,min,max},
-`note` {prompt}, `tuple` {prompt, type, members[]} — a generalized
-x-tuple of one data type (`audio`/`image`/`text`/`record`/`code`;
-members {src|text|record|code|diff, label?, alt?, lang?, path?}, labels default a/b/c/… by position, no other
-labeling). answer is subset selection — which members match the
-prompt — saved as `value.selected` (empty list = neither, a real
-answer; all members = both/all), plus a note. audio tuples can opt
-in to listen tracking with payload `track_listen: true` (absent/false
-tracks nothing; listened time is shown in the player ui when on):
-per-member played seconds/plays/furthest position, saved as
-`value.listen.<label>.{played_s,plays,max_pos_s}`. totals flush on
-pause/ended, every 15s while playing, and page hide — no answer
-re-tap needed; a flush before answering saves totals without
-counting as answered, and never overwrites selection or note. audio members may
-carry `peaks` (normalized amplitudes, `tools/peaks.py <file>` computes
-them): the player renders a waveform that fills along progress with a
-playhead, furthest-listened tick, and time readout; tap seeks. no
-peaks = plain player. any tuple can opt in to general engagement
-with payload `track_engagement: true`: per-member dwell/expands/max
-visible fraction saved as `value.engagement.<label>`, shown in ui,
-server clamps/merges. record members render key/value rows (nested
-expands); code members render code or diff (+/- in text); long text
-heads + expands. pattern-grid/theme/video are named debt in spec.
-payload fields beyond those round-trip untouched.
-sealed data (a/b mappings, model names) never goes in — keep it with the
-creating agent and join on item_id when reading results.
+item kinds:
+
+- `pairwise` {prompt, a, b}
+- `verdict` / `choice` / `image-verdict` {prompt, options[], subject?,
+  image_url?, images[] (member grid)}
+- `rating` {prompt, min, max}
+- `note` {prompt}
+- `tuple` {prompt, type, members[]} — a generalized x-tuple of one
+  data type (`audio`/`image`/`text`/`record`/`code`; members
+  {src|text|record|code|diff, label?, alt?, lang?, path?}, labels
+  default a/b/c/… by position, no other labeling). the answer is
+  subset selection — which members match the prompt — saved as
+  `value.selected` (empty list = neither, a real answer; all members
+  = both/all), plus a note.
+
+tuple extras, all opt-in per item:
+
+- audio tuples can carry listen tracking with payload
+  `track_listen: true` (absent/false tracks nothing; listened time is
+  shown in the player ui when on): per-member played
+  seconds/plays/furthest position, saved as
+  `value.listen.<label>.{played_s,plays,max_pos_s}`. totals flush on
+  pause/ended, every 15s while playing, and page hide — no answer
+  re-tap needed; a flush before answering saves totals without
+  counting as answered, and never overwrites selection or note.
+- audio members may carry `peaks` (normalized amplitudes,
+  `tools/peaks.py <file>` computes them): the player renders a
+  waveform that fills along progress with a playhead,
+  furthest-listened tick, and time readout; tap seeks. no peaks =
+  plain player.
+- any tuple can carry general engagement tracking with payload
+  `track_engagement: true`: per-member dwell/expands/max visible
+  fraction saved as `value.engagement.<label>`, shown in ui, server
+  clamps/merges.
+- record members render key/value rows (nested expands); code members
+  render code or diff (+/- in text); long text heads + expands.
+
+payload fields beyond those round-trip untouched. sealed data (a/b
+mappings, model names) never goes in — keep it with the creating
+agent and join on item_id when reading results.
 
 api: `POST /api/sessions`, `GET /api/sessions`,
 `GET /api/sessions/<id>`, `GET /api/sessions/<id>/results`,
@@ -88,10 +101,10 @@ python3 -m unittest discover tests
 ```
 
 deploys go through the casu driver (`elicit` registry entry): dev
-channel for the dev instance, service channel for canonical. renamed
-from ratify 2026-12-22 (oz: "call it elicit"); the old ratify.dev host
-redirects to canonical, and `RATIFY_*` env names still read as fallbacks
-while consumers finish renaming.
+channel for the dev instance, service channel for canonical. elicit
+was formerly called ratify; the old ratify.dev host redirects to
+canonical, and `RATIFY_*` env names still read as fallbacks while
+consumers finish renaming.
 
 ## jargon
 
