@@ -711,6 +711,11 @@ def page(title, body):
 <meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="two stacked cards with a check and an x, tap targets">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="elicit">
+<meta name="twitter:description" content="structured elicitation: oz taps answers, they save live, agent checks results.">
+<meta name="twitter:image" content="https://elicit.casuconsulto.click/assets/og.png">
+<meta name="theme-color" content="#111418">
+<link rel="canonical" href="https://elicit.casuconsulto.click/">
 <link rel="icon" href="/assets/favicon.svg">
 <link rel="manifest" href="/assets/manifest.webmanifest">
 <style>{CSS}</style></head><body>
