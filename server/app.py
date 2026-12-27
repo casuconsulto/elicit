@@ -424,6 +424,36 @@ pre.ansi{background:#000;color:#ddd;border:1px solid var(--line);border-radius:8
 .ctx{opacity:.75;font-size:14px;margin:4px 0}
 kbd{opacity:.75}
 details.member-more summary{min-height:52px;display:flex;align-items:center;cursor:pointer;font-weight:700}
+/* question screens are just questions: compact bar, no front matter */
+body.session{max-width:none;padding:0}
+.topbar{position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:14px;
+padding:8px 14px;background:var(--bg);border-bottom:1px solid var(--line);font-weight:700}
+.topbar .spacer{flex:1}
+.topbar a,.topbar summary{text-decoration:none;min-height:44px;display:inline-flex;align-items:center}
+details.about{position:relative}
+details.about summary{cursor:pointer;list-style:none;color:var(--acc)}
+details.about .about-body{position:absolute;right:0;top:48px;width:min(86vw,420px);
+background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;
+font-weight:400;z-index:4;box-shadow:0 12px 32px rgba(0,0,0,.45)}
+details.about .about-body h2{margin:0 0 8px;font-size:19px}
+details.about .about-body label{display:block;margin:8px 0}
+main.session-main{max-width:760px;margin:0 auto;padding:10px 14px 84px}
+body.one main.session-main .card{min-height:calc(100dvh - 150px);display:flex;flex-direction:column;margin:0}
+body.one main.session-main .card form{margin-top:auto}
+.card form textarea{height:48px;min-height:48px;resize:vertical}
+.card form textarea:focus{height:96px}
+.bottomnav{position:fixed;left:0;right:0;bottom:0;z-index:3;display:flex;gap:8px;
+padding:8px 14px calc(8px + env(safe-area-inset-bottom));background:var(--bg);
+border-top:1px solid var(--line)}
+.bottomnav a{flex:1;text-decoration:none}
+.bottomnav button,.bottomnav form{flex:1;margin:0}
+.bottomnav button{width:100%;min-height:52px;margin:0}
+.welcome{max-width:620px;margin:0 auto;padding:32px 18px}
+.welcome h1{font-size:28px;line-height:1.2}
+.welcome .start{display:block;text-decoration:none}
+.welcome .start button{width:100%;min-height:72px;font-size:20px;font-weight:800}
+.progress-track{height:4px;background:var(--line)}
+.progress-track i{display:block;height:100%;background:var(--acc)}
 """
 
 JS = """
@@ -495,7 +525,7 @@ function saveListen(f){
   headers:{'x-elicit-ajax':'1'}}).then(async r=>{
   if(r.ok){f.dataset.listenSaved=sig;const d=await r.json();
    const bar=document.getElementById('bar');
-   if(bar&&d.progress)bar.textContent='answered '+d.progress.answered+' / '+d.progress.total;}
+   if(bar&&d.progress)bar.textContent=d.progress.answered+' / '+d.progress.total;const pf=document.getElementById('progfill');if(pf&&d.progress.total)pf.style.width=(100*d.progress.answered/d.progress.total)+'%';}
  }).catch(()=>{}).finally(()=>{delete f.dataset.listenSaving;});}
 document.querySelectorAll('audio[data-track-listen]').forEach(a=>{
  const f=listenForm(a);
@@ -639,7 +669,7 @@ document.querySelectorAll('form[data-ajax]').forEach(f=>{
     if(f.querySelector('audio[data-track-listen]'))
      f.dataset.listenSaved=listenSignature(f);
     const bar=document.getElementById('bar');
-    if(bar&&d.progress)bar.textContent='answered '+d.progress.answered+' / '+d.progress.total;
+    if(bar&&d.progress)bar.textContent=d.progress.answered+' / '+d.progress.total;
     const st=f.querySelector('.saved');if(st)st.textContent='saved ✓';
     if(btn&&btn.name==='choice'){
      if(!location.pathname.endsWith('/list'))location.reload();
@@ -694,8 +724,8 @@ addEventListener('pageshow',e=>{
 """
 
 
-def page(title, body):
-    """wrap body html in the page shell (head metadata, theme/palette pickers, inline css/js)."""
+def page(title, body, body_class=""):
+    """wrap body html in the page shell. session pages (body_class set) skip the site header — question screens carry only a compact bar; theme/palette live in the session about panel."""
     pill = "" if CFG.get("channel") == "prod" else \
         '<div class="pill">under development</div>'
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -718,11 +748,11 @@ def page(title, body):
 <link rel="canonical" href="https://elicit.casuconsulto.click/">
 <link rel="icon" href="/assets/favicon.svg">
 <link rel="manifest" href="/assets/manifest.webmanifest">
-<style>{CSS}</style></head><body>
-<header><a href="/">elicit</a>
+<style>{CSS}</style></head><body class="{body_class}">
+{"" if body_class else """<header><a href="/">elicit</a>
 <label>theme <select id="theme"><option>dark</option><option>light</option></select></label>
 <label>palette <select id="palette"><option>default</option><option>glitch</option>
-<option>amber</option></select></label></header>
+<option>amber</option></select></label></header>"""}
 {body}{pill}
 <script>{JS}</script></body></html>"""
 
@@ -1047,7 +1077,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(b)))
         self.send_header("cache-control", cache)
         for k, v in (extra or {}).items():
-            self.send_header(k, v)
+            for one in (v if isinstance(v, list) else [v]):
+                self.send_header(k, one)
         self.end_headers()
         if not getattr(self, "head_only", False):
             self.wfile.write(b)
@@ -1178,38 +1209,102 @@ class Handler(BaseHTTPRequestHandler):
                 if not sess:
                     return self.send_body(404, page("elicit", "<p>no such session.</p>"))
                 prog = sess["progress"]
-                head = (f'<div id="bar">answered {prog["answered"]} / {prog["total"]}'
-                        f' · {esc(sess["status"])}</div>'
-                        f'<h1>{esc(sess["title"])}</h1><p>{esc(sess["purpose"])}</p>'
-                        f'<p class="muted">{esc(sess["decision_rule"])}</p>'
-                        f'<p><a href="/s/{esc(sess["id"])}">one at a time</a> · '
-                        f'<a href="/s/{esc(sess["id"])}/list">list view</a></p>')
-                if m.group(2) == "/list":
+                qs = urllib.parse.parse_qs(
+                    urllib.parse.urlparse(self.path).query)
+                sid = esc(sess["id"])
+                # front matter once: a fresh session (nothing answered,
+                # welcome not yet seen) opens on a welcome screen —
+                # title/purpose/decision rule + start. every question
+                # screen after that is just the question; explanation
+                # lives in the collapsed about panel and the session
+                # list, never replicated above questions.
+                seen = f"elicit_seen_{sess['id']}=1" in \
+                    self.headers.get("cookie", "")
+                begin = qs.get("begin", [None])[0] == "1"
+                cookies = [cookie_header()]
+                if (begin or m.group(2) or qs.get("item")) and not seen:
+                    cookies.append(
+                        f"elicit_seen_{sess['id']}=1; Path=/s/{sess['id']}; "
+                        "SameSite=Lax; Secure; Max-Age=2592000")
+                if (not m.group(2) and not seen and not begin
+                        and prog["answered"] == 0
+                        and not qs.get("item")):
+                    welcome = (
+                        f'<main class="welcome"><h1>{esc(sess["title"])}</h1>'
+                        + (f'<p>{esc(sess["purpose"])}</p>'
+                           if sess["purpose"] else "")
+                        + (f'<p class="muted">{esc(sess["decision_rule"])}</p>'
+                           if sess["decision_rule"] else "")
+                        + f'<p class="muted">{prog["total"]} questions</p>'
+                        f'<a class="start" href="/s/{sid}?begin=1">'
+                        '<button type="button">start</button></a>'
+                        f'<p><a href="/">sessions</a></p></main>')
+                    return self.send_body(
+                        200, page(sess["title"], welcome, "session"),
+                        extra={"set-cookie": cookies})
+                listing = m.group(2) == "/list"
+                pct = round(100 * prog["answered"] / prog["total"]) \
+                    if prog["total"] else 100
+                about = (
+                    '<details class="about"><summary>about</summary>'
+                    '<div class="about-body">'
+                    f'<h2>{esc(sess["title"])}</h2>'
+                    + (f'<p>{esc(sess["purpose"])}</p>'
+                       if sess["purpose"] else "")
+                    + (f'<p class="muted">{esc(sess["decision_rule"])}</p>'
+                       if sess["decision_rule"] else "")
+                    + '<label>theme <select id="theme"><option>dark</option>'
+                      '<option>light</option></select></label>'
+                      '<label>palette <select id="palette">'
+                      '<option>default</option><option>glitch</option>'
+                      '<option>amber</option></select></label>'
+                      '</div></details>')
+                toggle = (f'<a href="/s/{sid}">one at a time</a>' if listing
+                          else f'<a href="/s/{sid}/list">list</a>')
+                head = (
+                    f'<div class="topbar"><a href="/">‹ sessions</a>'
+                    f'<span id="bar">{prog["answered"]} / {prog["total"]}</span>'
+                    '<span class="spacer"></span>'
+                    f'{toggle}{about}</div>'
+                    f'<div class="progress-track"><i id="progfill" style="width:{pct}%">'
+                    '</i></div>')
+                done = (f'<form method="post" action="/s/{sid}/done">'
+                        '<button type="submit">done</button></form>')
+                nav = ""
+                if listing:
                     body = "".join(item_html(sess, i) for i in sess["items"])
+                    nav = f'<div class="bottomnav">{done}</div>'
                 else:
                     # one at a time is the shape: first unanswered,
                     # resumable; ?item=<id> revisits a specific item
-                    want = urllib.parse.parse_qs(
-                        urllib.parse.urlparse(self.path).query).get("item", [None])[0]
+                    want = qs.get("item", [None])[0]
                     nxt = next((i for i in sess["items"] if i["id"] == want), None) or \
                         next((i for i in sess["items"] if not i["answered"]), None)
                     if nxt:
                         pos = nxt["position"]
                         prev_i = sess["items"][pos - 1] if pos > 0 else None
                         next_i = sess["items"][pos + 1] if pos + 1 < len(sess["items"]) else None
-                        nav = '<div class="card" style="display:flex;gap:8px">'
+                        nav = '<div class="bottomnav">'
                         if prev_i:
-                            nav += f'<a href="/s/{esc(sess["id"])}?item={esc(prev_i["id"])}"><button type="button">← back <kbd>u</kbd></button></a>'
+                            nav += (f'<a href="/s/{sid}?item={esc(prev_i["id"])}">'
+                                    '<button type="button">← back <kbd>u</kbd>'
+                                    '</button></a>')
                         if next_i:
-                            nav += f'<a href="/s/{esc(sess["id"])}?item={esc(next_i["id"])}"><button type="button">skip → <kbd>s</kbd></button></a>'
-                        nav += "</div>"
-                        body = item_html(sess, nxt) + nav
+                            nav += (f'<a href="/s/{sid}?item={esc(next_i["id"])}">'
+                                    '<button type="button">skip → <kbd>s</kbd>'
+                                    '</button></a>')
+                        nav += done + "</div>"
+                        body = item_html(sess, nxt)
                     else:
-                        body = "<p>all answered. 🎉</p>"
-                done = (f'<form method="post" action="/s/{esc(sess["id"])}/done">'
-                        '<button type="submit">i\'m done — tell tacitus</button></form>')
-                return self.send_body(200, page(sess["title"], head + body + done),
-                                      extra={"set-cookie": cookie_header()})
+                        body = ('<div class="card"><p>all answered. 🎉</p>'
+                                + done + '</div>')
+                return self.send_body(
+                    200,
+                    page(sess["title"],
+                         head + f'<main class="session-main">{body}</main>'
+                         + nav,
+                         "session " + ("list" if listing else "one")),
+                    extra={"set-cookie": cookies})
         return self.send_body(404, page("elicit", "<p>not found.</p>"))
 
     def api_get(self, path):

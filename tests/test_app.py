@@ -285,7 +285,7 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(code, 201, body)
         _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
         cookie = headers["set-cookie"].split(";")[0]
-        for view in ("/s/t-tuple", "/s/t-tuple/one"):
+        for view in ("/s/t-tuple?begin=1", "/s/t-tuple/one"):
             code, body, _ = self.req("GET", view, cookie=cookie)
             self.assertEqual(code, 200)
             self.assertIn('data-side="a"', body)
@@ -664,6 +664,47 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(v[0]["engagement"]["b"]["dwell_s"], 0)
         self.assertNotIn("engagement", v[1])
 
+    def test_front_matter_once(self):
+        # welcome once, then question screens never replicate the
+        # explanation: purpose/decision live in welcome + collapsed
+        # about + session list only.
+        code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token",
+            body={"id": "t-front", "title": "front session",
+                  "purpose": "why this exists",
+                  "decision_rule": "majority rules",
+                  "items": [{"id": "t-front-1", "kind": "verdict",
+                             "payload": {"prompt": "ok?",
+                                         "options": ["yes", "no"]}}]})
+        self.assertEqual(code, 201, body)
+        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
+        cookie = headers["set-cookie"].split(";")[0]
+        code, body, _ = self.req("GET", "/s/t-front", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("why this exists", body)
+        self.assertIn('href="/s/t-front?begin=1"', body)
+        self.assertNotIn('name="choice"', body)
+        code, body, headers = self.req(
+            "GET", "/s/t-front?begin=1", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn('name="choice"', body)
+        self.assertIn("elicit_seen_t-front=1",
+                      str(headers.get_all("set-cookie")))
+        # explanation only inside collapsed about, no heading block
+        self.assertNotIn("<h1>", body)
+        about = body.split('<details class="about">')[1].split("</details>")[0]
+        self.assertIn("why this exists", about)
+        self.assertEqual(body.count("why this exists"), 1)
+        # seen cookie: straight to questions, no welcome again
+        code, body, _ = self.req(
+            "GET", "/s/t-front",
+            cookie=cookie + "; elicit_seen_t-front=1")
+        self.assertIn('name="choice"', body)
+        self.assertNotIn('class="welcome"', body)
+        # list view: same rule
+        code, body, _ = self.req("GET", "/s/t-front/list", cookie=cookie)
+        self.assertNotIn("<h1>", body)
+        self.assertEqual(body.count("why this exists"), 1)
+
     def test_ansi_verdict_keyboard(self):
         # ansi/mirc burst rendered as appeared, blind binary, a/c keys
         code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token",
@@ -678,7 +719,7 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(code, 201, body)
         code, _, headers = self.req("POST", "/login", form="passcode=test-pass")
         cookie = headers.get("set-cookie", "").split(";")[0]
-        code, body, _ = self.req("GET", "/s/t-ansi", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t-ansi?begin=1", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertIn('class="ansi"', body)
         self.assertIn("#ff9c9c", body)  # extended mirc 76 fg
