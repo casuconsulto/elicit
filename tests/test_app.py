@@ -86,7 +86,7 @@ class ElicitTest(unittest.TestCase):
         # oz login + static-first ui contains items without js
         code, _, headers = self.req("POST", "/login", form="passcode=test-pass")
         cookie = headers["set-cookie"].split(";")[0]
-        code, body, _ = self.req("GET", "/s/t1", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t1/list", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertIn("aaa", body)
         self.assertIn("prefer a", body)
@@ -121,7 +121,7 @@ class ElicitTest(unittest.TestCase):
         self.assertIn("https://elicit.casuconsulto.click/assets/og.png", body)
         self.assertNotIn("under development", body)
         self.assertNotIn("ratify.dev", body)
-        code, body, _ = self.req("GET", "/s/t1", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t1/list", cookie=cookie)
         # member grid renders server-side, options labelled
         self.assertIn('class="grid"', body)
         self.assertIn("group-right", body)
@@ -158,7 +158,7 @@ class ElicitTest(unittest.TestCase):
         # empty choice (the ajax submitter bug shape) refused, not counted
         self.assertEqual(self.req("POST", "/s/t-sel/respond", cookie=cookie,
                                   form="item_id=t-sel-1&note=x")[0], 400)
-        code, body, _ = self.req("GET", "/s/t-sel", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t-sel/list", cookie=cookie)
         self.assertEqual(code, 200)
         # exactly one selected per item, check marker + aria, not color alone
         self.assertEqual(body.count('class="sel"'), 5)
@@ -210,7 +210,7 @@ class ElicitTest(unittest.TestCase):
         self.assertIn("wrong passcode", body)
         self.assertIn('name="next" value="/s/t1"', body)
         self.assertIsNone(headers.get("set-cookie"))
-        code, body, _ = self.req("GET", "/s/t1", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t1/list", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertIn("aaa", body)
         # unauthed deep link: login carries next back to the session
@@ -222,7 +222,7 @@ class ElicitTest(unittest.TestCase):
             "POST", "/login", form="passcode=test-pass&next=//evil.example")
         self.assertEqual(headers["location"], "/")
         # image click is a lightbox, not a navigation away
-        code, body, _ = self.req("GET", "/s/t1", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t1/list", cookie=cookie)
         self.assertIn('class="zoom"', body)
         self.assertIn("zoom.classList.add('open')", body)
         # bfcache-restored login page reloads instead of prompting
@@ -294,7 +294,7 @@ class ElicitTest(unittest.TestCase):
             self.assertIn('name="preset" value="neither"', body)
             self.assertIn('name="preset" value="all"', body)
             self.assertIn('name="note"', body)
-        code, body, _ = self.req("GET", "/s/t-tuple", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t-tuple/list", cookie=cookie)
         # 3-member tuple labels a/b/c; text and image members render
         # through the same kind
         self.assertIn('data-side="c"', body)
@@ -370,7 +370,7 @@ class ElicitTest(unittest.TestCase):
         # hidden fields carry listen totals across reloads
         self.req("POST", "/s/t-tuple/respond", cookie=cookie,
                  form="item_id=t-tuple-1&selected=b")
-        code, body, _ = self.req("GET", "/s/t-tuple", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t-tuple/list", cookie=cookie)
         self.assertIn('class="member sel"', body)
         self.assertRegex(body, r'type="checkbox" name="selected" value="b" checked')
         self.assertIn('name="listen_a_played_s" value="50.0"', body)
@@ -404,7 +404,7 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(code, 201, body)
         _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
         cookie = headers["set-cookie"].split(";")[0]
-        code, body, _ = self.req("GET", "/s/t-listen", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t-listen/list", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertNotIn("a.form", body)
         self.assertIn("closest('form')", body)
@@ -498,7 +498,7 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(code, 201, body)
         _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
         cookie = headers["set-cookie"].split(";")[0]
-        code, body, _ = self.req("GET", "/s/t-wave", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t-wave/list", cookie=cookie)
         self.assertEqual(code, 200)
         # waveform only for the member with peaks; plain player fallback
         self.assertEqual(body.count('class="wave"'), 1)
@@ -630,7 +630,7 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(code, 201, body)
         _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
         cookie = headers["set-cookie"].split(";")[0]
-        code, body, _ = self.req("GET", "/s/t-rc", cookie=cookie)
+        code, body, _ = self.req("GET", "/s/t-rc/list", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertIn("<dt>name</dt><dd>alpha</dd>", body)
         self.assertIn("expand meta", body)

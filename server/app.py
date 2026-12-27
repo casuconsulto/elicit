@@ -386,9 +386,10 @@ max-width:760px;padding:16px;line-height:1.5;background:var(--bg);color:var(--fg
 :root{--bg:#111418;--fg:#eee;--card:#1a1f26;--line:#3a424e;--acc:#7ee787}
 body[data-theme=light]{--bg:#f6f6f2;--fg:#16181c;--card:#fff;--line:#c9cdd4;--acc:#0a7d33}
 body[data-palette=glitch]{--acc:#ff5fd2}body[data-palette=amber]{--acc:#ffb454}
+.card form{display:flex;flex-wrap:wrap;gap:8px}.card form textarea,.card form .member,.card form .saved{flex:1 1 100%}
 .card{border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0;background:var(--card)}
 .reply{white-space:pre-wrap;border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0}
-button,input[type=submit]{min-height:52px;padding:12px 20px;border-radius:10px;font-size:17px;
+button,input[type=submit]{min-height:64px;flex:1 1 140px;padding:12px 20px;border-radius:10px;font-size:17px;
 border:2px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;margin:6px 6px 6px 0}
 button.sel{border:3px solid var(--fg);outline:3px solid var(--acc);outline-offset:2px;
 background:var(--acc);color:#111;font-weight:800;text-decoration:underline;text-underline-offset:4px}
@@ -641,7 +642,7 @@ document.querySelectorAll('form[data-ajax]').forEach(f=>{
     if(bar&&d.progress)bar.textContent='answered '+d.progress.answered+' / '+d.progress.total;
     const st=f.querySelector('.saved');if(st)st.textContent='saved ✓';
     if(btn&&btn.name==='choice'){
-     if(location.pathname.endsWith('/one'))location.reload();
+     if(!location.pathname.endsWith('/list'))location.reload();
      else{const cs=cards(),card=f.closest('.card');
       const nxt=cs.slice(cs.indexOf(card)+1).find(c=>!c.querySelector('button.sel'));
       if(nxt)gotoCard(nxt);}}
@@ -663,10 +664,18 @@ document.addEventListener('keydown',e=>{
  if(t&&(t.tagName==='TEXTAREA'||t.tagName==='INPUT'||t.tagName==='SELECT'))return;
  const k=e.key.toLowerCase(),cur=currentCard();if(!cur)return;
  const cs=cards(),idx=cs.indexOf(cur);
- if(k==='s'||k==='arrowright'){gotoCard(cs[idx+1]);e.preventDefault();return;}
- if(k==='u'||k==='arrowleft'){gotoCard(cs[idx-1]);e.preventDefault();return;}
+ if(k==='s'||k==='arrowright'){
+  if(cs.length>1&&cs[idx+1])gotoCard(cs[idx+1]);
+  else{const a=[...document.querySelectorAll('a')].find(x=>x.textContent.includes('skip'));if(a)location.href=a.href;}
+  e.preventDefault();return;}
+ if(k==='u'||k==='arrowleft'){
+  if(cs.length>1&&cs[idx-1])gotoCard(cs[idx-1]);
+  else{const a=[...document.querySelectorAll('a')].find(x=>x.textContent.includes('back'));if(a)location.href=a.href;}
+  e.preventDefault();return;}
  const btn=cur.querySelector('button[data-key="'+k+'"]');
- if(btn){btn.click();e.preventDefault();}});
+ if(btn){btn.click();e.preventDefault();return;}
+ const cb=cur.querySelector('input[type=checkbox][data-key="'+k+'"]');
+ if(cb){cb.checked=!cb.checked;cb.dispatchEvent(new Event('change'));e.preventDefault();}});
 const t=document.getElementById('theme'),p=document.getElementById('palette');
 function apply(){document.body.dataset.theme=localStorage.elicitTheme||localStorage.ratifyTheme||'dark';
  document.body.dataset.palette=localStorage.elicitPalette||localStorage.ratifyPalette||'default';
@@ -984,16 +993,17 @@ def item_html(sess, item):
     elif item["kind"] == "pairwise":
         for side in ("a", "b"):
             form.append(choice_button("choice", side, f"prefer {side}",
-                                      cur.get("choice") == side))
+                                      cur.get("choice") == side, key=side))
     elif item["kind"] in ("verdict", "choice", "image-verdict"):
         opts = p.get("options") or ["right", "wrong", "other"]
         keys = p.get("keys") or {}
-        for o in opts:
+        for n, o in enumerate(opts):
             form.append(choice_button("choice", o, o, cur.get("choice") == o,
-                                      key=keys.get(o)))
+                                      key=keys.get(o) or str(n + 1)))
     elif item["kind"] == "rating":
         for n in range(int(p.get("min", 1)), int(p.get("max", 5)) + 1):
-            form.append(choice_button("rating", n, n, cur.get("rating") == n))
+            form.append(choice_button("rating", n, n, cur.get("rating") == n,
+                                      key=str(n)))
     form.append(f'<textarea name="note" placeholder="note (optional)" rows="2">'
                 f'{esc((resp or {}).get("note", ""))}</textarea>')
     if item["kind"] == "note":
@@ -1157,7 +1167,7 @@ class Handler(BaseHTTPRequestHandler):
                     for r in rows) or "<p>no sessions yet.</p>"
                 return self.send_body(200, page("elicit", f"<h1>sessions</h1>{cards}"),
                                       extra={"set-cookie": cookie_header()})
-            m = re.match(r"^/s/([a-z0-9-]+)(/one)?$", path)
+            m = re.match(r"^/s/([a-z0-9-]+)(/one|/list)?$", path)
             if m:
                 sess = get_session(c, m.group(1))
                 if not sess:
@@ -1167,13 +1177,30 @@ class Handler(BaseHTTPRequestHandler):
                         f' · {esc(sess["status"])}</div>'
                         f'<h1>{esc(sess["title"])}</h1><p>{esc(sess["purpose"])}</p>'
                         f'<p class="muted">{esc(sess["decision_rule"])}</p>'
-                        f'<p><a href="/s/{esc(sess["id"])}">list view</a> · '
-                        f'<a href="/s/{esc(sess["id"])}/one">one by one</a></p>')
-                if m.group(2):
-                    nxt = next((i for i in sess["items"] if not i["answered"]), None)
-                    body = item_html(sess, nxt) if nxt else "<p>all answered. 🎉</p>"
-                else:
+                        f'<p><a href="/s/{esc(sess["id"])}">one at a time</a> · '
+                        f'<a href="/s/{esc(sess["id"])}/list">list view</a></p>')
+                if m.group(2) == "/list":
                     body = "".join(item_html(sess, i) for i in sess["items"])
+                else:
+                    # one at a time is the shape: first unanswered,
+                    # resumable; ?item=<id> revisits a specific item
+                    want = urllib.parse.parse_qs(
+                        urllib.parse.urlparse(self.path).query).get("item", [None])[0]
+                    nxt = next((i for i in sess["items"] if i["id"] == want), None) or \
+                        next((i for i in sess["items"] if not i["answered"]), None)
+                    if nxt:
+                        pos = nxt["position"]
+                        prev_i = sess["items"][pos - 1] if pos > 0 else None
+                        next_i = sess["items"][pos + 1] if pos + 1 < len(sess["items"]) else None
+                        nav = '<div class="card" style="display:flex;gap:8px">'
+                        if prev_i:
+                            nav += f'<a href="/s/{esc(sess["id"])}?item={esc(prev_i["id"])}"><button type="button">← back <kbd>u</kbd></button></a>'
+                        if next_i:
+                            nav += f'<a href="/s/{esc(sess["id"])}?item={esc(next_i["id"])}"><button type="button">skip → <kbd>s</kbd></button></a>'
+                        nav += "</div>"
+                        body = item_html(sess, nxt) + nav
+                    else:
+                        body = "<p>all answered. 🎉</p>"
                 done = (f'<form method="post" action="/s/{esc(sess["id"])}/done">'
                         '<button type="submit">i\'m done — tell tacitus</button></form>')
                 return self.send_body(200, page(sess["title"], head + body + done),

@@ -8,7 +8,7 @@ api. no export-by-hand, no one-off judge pages. ratification — oz
 approving or rejecting a proposal — is one session type among several.
 
 live: https://elicit.casuconsulto.click/ — log in with the casu
-passcode, pick a session, tap. list view or one-by-one. "i'm done"
+passcode, pick a session, tap. one item at a time by default (list view linked), phone-sized answer buttons, shortcut keys on desktop. "i'm done"
 button at the bottom when finished. answers save as you tap; stopping
 halfway is fine, progress is kept. dev instance (same code, separate
 data): https://elicit.dev.casuconsulto.click/.
