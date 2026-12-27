@@ -664,6 +664,37 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(v[0]["engagement"]["b"]["dwell_s"], 0)
         self.assertNotIn("engagement", v[1])
 
+    def test_ansi_verdict_keyboard(self):
+        # ansi/mirc burst rendered as appeared, blind binary, a/c keys
+        code, body, _ = self.req("POST", "/api/sessions", token="test-agent-token",
+            body={"id": "t-ansi", "title": "ansi", "items": [{
+                "id": "t-ansi-1", "kind": "verdict",
+                "payload": {"prompt": "art or chat?",
+                            "options": ["art", "chat"],
+                            "keys": {"art": "a", "chat": "c"},
+                            "context": "#tcpdirect <nick> 2026-12-27",
+                            "ansi_lines": ["\x0376,30\u258d \x02bold\x0f plain",
+                                           "\x1b[31mred\x1b[0m <script>"]}}]})
+        self.assertEqual(code, 201, body)
+        code, _, headers = self.req("POST", "/login", form="passcode=test-pass")
+        cookie = headers.get("set-cookie", "").split(";")[0]
+        code, body, _ = self.req("GET", "/s/t-ansi", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn('class="ansi"', body)
+        self.assertIn("#ff9c9c", body)  # extended mirc 76 fg
+        self.assertIn("background:#747400", body)  # extended 30 bg
+        self.assertIn("font-weight:bold", body)
+        self.assertIn('data-key="a"', body)
+        self.assertIn('data-key="c"', body)
+        self.assertIn("#tcpdirect &lt;nick&gt;", body)
+        self.assertNotIn("<script>", body.split('class="ansi"')[1].split("</pre>")[0])
+        self.assertNotIn("\x03", body)
+        # bad ansi_lines refused
+        code, _, _ = self.req("POST", "/api/sessions", token="test-agent-token",
+            body={"id": "t-ansi-bad", "title": "x", "items": [{
+                "kind": "verdict", "payload": {"ansi_lines": "nope"}}]})
+        self.assertEqual(code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

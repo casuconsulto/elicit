@@ -127,6 +127,14 @@ def create_session(c, body):
     for it in items:
         if it.get("kind") not in KINDS or not isinstance(it.get("payload"), dict):
             raise ValueError(f"bad item kind/payload: {it.get('kind')}")
+        p0 = it["payload"]
+        if "ansi_lines" in p0 and not (isinstance(p0["ansi_lines"], list)
+                and all(isinstance(x, str) for x in p0["ansi_lines"])):
+            raise ValueError("ansi_lines must be a list of strings")
+        if "keys" in p0 and not (isinstance(p0["keys"], dict) and all(
+                isinstance(k, str) and isinstance(v, str) and len(v) == 1
+                for k, v in p0["keys"].items())):
+            raise ValueError("keys must map option -> single character")
         if it["kind"] == "tuple":
             p = it["payload"]
             if p.get("type") not in TUPLE_TYPES:
@@ -411,6 +419,9 @@ border-radius:8px;padding:10px;margin:8px 0;font-size:14px;overflow-x:auto}
 pre.code .add{font-weight:700}pre.code .del{opacity:.65;text-decoration:line-through}
 dl.record{margin:8px 0}dl.record dt{font-weight:700;opacity:.75;font-size:13px}
 dl.record dd{margin:0 0 8px;white-space:pre-wrap;word-break:break-word}
+pre.ansi{background:#000;color:#ddd;border:1px solid var(--line);border-radius:8px;padding:12px;margin:8px 0;overflow:auto;max-height:62vh;white-space:pre;font:14px/1.25 ui-monospace,monospace}
+.ctx{opacity:.75;font-size:14px;margin:4px 0}
+kbd{opacity:.75}
 details.member-more summary{min-height:52px;display:flex;align-items:center;cursor:pointer;font-weight:700}
 """
 
@@ -629,7 +640,33 @@ document.querySelectorAll('form[data-ajax]').forEach(f=>{
     const bar=document.getElementById('bar');
     if(bar&&d.progress)bar.textContent='answered '+d.progress.answered+' / '+d.progress.total;
     const st=f.querySelector('.saved');if(st)st.textContent='saved ✓';
+    if(btn&&btn.name==='choice'){
+     if(location.pathname.endsWith('/one'))location.reload();
+     else{const cs=cards(),card=f.closest('.card');
+      const nxt=cs.slice(cs.indexOf(card)+1).find(c=>!c.querySelector('button.sel'));
+      if(nxt)gotoCard(nxt);}}
   }else{f.dataset.native='1';f.requestSubmit(btn)}})});
+
+// keyboard labeling: buttons may carry data-key (e.g. a=art c=chat);
+// s skips to next card, u goes back. current card = first card whose
+// top is at/above viewport middle, else first unanswered.
+function cards(){return[...document.querySelectorAll('.card')];}
+function currentCard(){
+ const cs=cards();if(!cs.length)return null;
+ let cur=cs[0];
+ for(const c of cs){if(c.getBoundingClientRect().top<=innerHeight/2)cur=c;}
+ return cur;}
+function gotoCard(c){if(c)c.scrollIntoView({block:'start'});}
+document.addEventListener('keydown',e=>{
+ if(e.metaKey||e.ctrlKey||e.altKey)return;
+ const t=e.target;
+ if(t&&(t.tagName==='TEXTAREA'||t.tagName==='INPUT'||t.tagName==='SELECT'))return;
+ const k=e.key.toLowerCase(),cur=currentCard();if(!cur)return;
+ const cs=cards(),idx=cs.indexOf(cur);
+ if(k==='s'||k==='arrowright'){gotoCard(cs[idx+1]);e.preventDefault();return;}
+ if(k==='u'||k==='arrowleft'){gotoCard(cs[idx-1]);e.preventDefault();return;}
+ const btn=cur.querySelector('button[data-key="'+k+'"]');
+ if(btn){btn.click();e.preventDefault();}});
 const t=document.getElementById('theme'),p=document.getElementById('palette');
 function apply(){document.body.dataset.theme=localStorage.elicitTheme||localStorage.ratifyTheme||'dark';
  document.body.dataset.palette=localStorage.elicitPalette||localStorage.ratifyPalette||'default';
@@ -681,14 +718,17 @@ def esc(x):
     return html.escape(str(x))
 
 
-def choice_button(name, value, label, selected):
+def choice_button(name, value, label, selected, key=None):
     """one tap-target choice/rating button, marked selected (class, aria-pressed, check) when it is the saved value."""
     cls = "sel" if selected else ""
     pressed = "true" if selected else "false"
     mark = "✓ " if selected else ""
     return (f'<button class="{cls}" name="{name}" value="{esc(value)}" '
-            f'aria-pressed="{pressed}"><span class="mark" aria-hidden="true">'
-            f'{mark}</span>{esc(label)}</button>')
+            f'aria-pressed="{pressed}"'
+            + (f' data-key="{esc(key)}"' if key else "")
+            + f'><span class="mark" aria-hidden="true">'
+            f'{mark}</span>{esc(label)}'
+            + (f' <kbd>{esc(key)}</kbd>' if key else "") + '</button>')
 
 
 def record_html(value, depth=0):
@@ -736,6 +776,105 @@ def text_html(text):
             f'<div class="reply">{esc(text)}</div></details>')
 
 
+MIRC = ["#ffffff","#000000","#00007f","#009300","#ff0000","#7f0000","#9c009c",
+        "#fc7f00","#ffff00","#00fc00","#009393","#00ffff","#0000fc","#ff00ff",
+        "#7f7f7f","#d2d2d2",
+        "#470000","#472100","#474700","#324700","#004700","#00472c","#004747","#002747",
+        "#000047","#2e0047","#470047","#47002a","#740000","#743a00","#747400","#517400",
+        "#007400","#007449","#007474","#004074","#000074","#4b0074","#740074","#740045",
+        "#b50000","#b56300","#b5b500","#7db500","#00b500","#00b571","#00b5b5","#0063b5",
+        "#0000b5","#7500b5","#b500b5","#b5006b","#ff0000","#ff8c00","#ffff00","#b2ff00",
+        "#00ff00","#00ffa0","#00ffff","#008cff","#0000ff","#a500ff","#ff00ff","#ff0098",
+        "#ff5959","#ffb459","#ffff71","#cfff60","#6fff6f","#65ffc9","#6dffff","#59b4ff",
+        "#5959ff","#c459ff","#ff66ff","#ff59bc","#ff9c9c","#ffd39c","#ffff9c","#e2ff9c",
+        "#9cff9c","#9cffdb","#9cffff","#9cd3ff","#9c9cff","#dc9cff","#ff9cff","#ff94d3",
+        "#000000","#131313","#282828","#363636","#4d4d4d","#656565","#818181","#9f9f9f",
+        "#bcbcbc","#e2e2e2","#ffffff"]
+
+
+def ansi_html(lines):
+    """render irc burst lines as appeared: mirc codes (\x03 fg,bg incl. extended 16-98, \x02 bold, \x1d italic, \x1f underline, \x16 reverse, \x0f reset, \x04 hex) + ansi sgr, in a black monospace pre. text is escaped; control codes never reach the page."""
+    out = []
+    for line in lines:
+        fg = bg = None
+        bold = ital = under = rev = False
+        buf = []
+        def flush():
+            if not buf:
+                return
+            f = (bg or "#000000") if rev else fg
+            b = (fg or "#dddddd") if rev else bg
+            style = "".join([
+                f"color:{f};" if f else "", f"background:{b};" if b else "",
+                "font-weight:bold;" if bold else "",
+                "font-style:italic;" if ital else "",
+                "text-decoration:underline;" if under else ""])
+            text = esc("".join(buf))
+            out.append(f'<span style="{style}">{text}</span>' if style else text)
+            buf.clear()
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if ch == "\x03":
+                flush()
+                m = re.match(r"(\d{1,2})(?:,(\d{1,2}))?", line[i+1:])
+                if m:
+                    n = int(m.group(1))
+                    fg = MIRC[n] if n < len(MIRC) else None
+                    if m.group(2) is not None:
+                        n = int(m.group(2))
+                        bg = MIRC[n] if n < len(MIRC) else None
+                    i += 1 + len(m.group(0))
+                else:
+                    fg = bg = None
+                    i += 1
+                continue
+            if ch == "\x04":
+                flush()
+                m = re.match(r"([0-9a-fA-F]{6})(?:,([0-9a-fA-F]{6}))?", line[i+1:])
+                if m:
+                    fg = "#" + m.group(1)
+                    if m.group(2):
+                        bg = "#" + m.group(2)
+                    i += 1 + len(m.group(0))
+                else:
+                    i += 1
+                continue
+            if ch == "\x02":
+                flush(); bold = not bold; i += 1; continue
+            if ch == "\x1d":
+                flush(); ital = not ital; i += 1; continue
+            if ch == "\x1f":
+                flush(); under = not under; i += 1; continue
+            if ch == "\x16":
+                flush(); rev = not rev; i += 1; continue
+            if ch == "\x0f":
+                flush(); fg = bg = None
+                bold = ital = under = rev = False; i += 1; continue
+            if ch == "\x1b":
+                flush()
+                m = re.match(r"\[([0-9;]*)m", line[i+1:])
+                if m:
+                    for c in [int(x) if x else 0 for x in m.group(1).split(";")]:
+                        if c == 0: fg = bg = None; bold = False
+                        elif c == 1: bold = True
+                        elif 30 <= c <= 37: fg = MIRC[c-30]
+                        elif 40 <= c <= 47: bg = MIRC[c-40]
+                        elif 90 <= c <= 97: fg = MIRC[c-90+8]
+                        elif 100 <= c <= 107: bg = MIRC[c-100+8]
+                    i += 1 + len(m.group(0))
+                else:
+                    i += 1
+                continue
+            if ch < " " and ch != "\t":
+                i += 1; continue
+            buf.append(ch); i += 1
+        flush()
+        out.append("\n")
+    return f'<pre class="ansi">{"".join(out)}</pre>'
+
+
+
 def item_html(sess, item):
     """render one item card: prompt, kind-specific subject/images, and its respond form with saved state."""
     p, resp = item["payload"], item["response"]
@@ -744,6 +883,10 @@ def item_html(sess, item):
            f'<div><b>{item["position"]+1}.</b> {esc(p.get("prompt", ""))}</div>']
     if p.get("subject"):
         out.append(f'<div class="reply">{esc(p["subject"])}</div>')
+    if p.get("context"):
+        out.append(f'<div class="ctx">{esc(p["context"])}</div>')
+    if isinstance(p.get("ansi_lines"), list):
+        out.append(ansi_html([str(x) for x in p["ansi_lines"]]))
     if item["kind"] == "image-verdict":
         imgs = p.get("images") or ([p["image_url"]] if p.get("image_url") else [])
         if len(imgs) > 1:
@@ -844,8 +987,10 @@ def item_html(sess, item):
                                       cur.get("choice") == side))
     elif item["kind"] in ("verdict", "choice", "image-verdict"):
         opts = p.get("options") or ["right", "wrong", "other"]
+        keys = p.get("keys") or {}
         for o in opts:
-            form.append(choice_button("choice", o, o, cur.get("choice") == o))
+            form.append(choice_button("choice", o, o, cur.get("choice") == o,
+                                      key=keys.get(o)))
     elif item["kind"] == "rating":
         for n in range(int(p.get("min", 1)), int(p.get("max", 5)) + 1):
             form.append(choice_button("rating", n, n, cur.get("rating") == n))

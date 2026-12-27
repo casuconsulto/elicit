@@ -43,6 +43,7 @@ item kinds:
   image_url?, images[] (member grid)}
 - `rating` {prompt, min, max}
 - `note` {prompt}
+- any verdict can carry `ansi_lines[]` (irc burst lines, mirc/ansi codes rendered as appeared in a black monospace block), `context` (channel/nick/time line), and `keys` {option: single char} for keyboard labeling — `s` skips, `u` goes back, answering advances to the next unanswered item; one-by-one view reloads to the next
 - `tuple` {prompt, type, members[]} — a generalized x-tuple of one
   data type (`audio`/`image`/`text`/`record`/`code`; members
   {src|text|record|code|diff, label?, alt?, lang?, path?}, labels
