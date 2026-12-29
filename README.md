@@ -111,3 +111,11 @@ consumers finish renaming.
 
 - session: one batch of questions with a decision rule.
 - item: one question. response: oz's saved answer to it.
+
+## glossary
+
+| term | meaning |
+|---|---|
+| casu | the org's infrastructure/registry tool |
+| casuconsulto | the org that owns these projects (and its domain) |
+| canonical | the public production hostname/address |
