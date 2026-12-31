@@ -285,11 +285,11 @@ class T(unittest.TestCase):
         self.assertEqual(s, 200)
         self.assertIn(b'name="csrf"', b)
         # csrf required on session answer POST
-        s, h, b = req("POST", "/s/oidc-t3/respond",
+        s, h, b = req("POST", "/s/oidc-t1/respond",
                       headers={"cookie": cookie},
                       form="item_id=oidc-t1-1&choice=a")
         self.assertEqual(s, 403)
-        s, h, b = req("POST", "/s/oidc-t3/respond",
+        s, h, b = req("POST", "/s/oidc-t1/respond",
                       headers={"cookie": cookie},
                       form=f"item_id=oidc-t1-1&choice=a&csrf={csrf}")
         self.assertEqual(s, 303, b)
