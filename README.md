@@ -101,6 +101,10 @@ python3 server/app.py --root . --port 8127 --db /tmp/elicit.db
 python3 -m unittest discover tests
 ```
 
+human login is unified auth (oidc client `elicit` at
+auth.casuconsulto.click; scopes `elicit:sessions:read/answer`;
+env `AUTH_CLIENT_ELICIT_SECRET` + `ELICIT_AGENT_TOKEN`).
+
 deploys go through the casu driver (`elicit` registry entry): dev
 channel for the dev instance, service channel for canonical. elicit
 was formerly called ratify; the old ratify.dev host redirects to

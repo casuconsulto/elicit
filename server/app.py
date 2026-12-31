@@ -7,6 +7,11 @@ others); oz taps answers in the ui;
 responses save live to sqlite; oz says done, agent GETs results.
 stdlib only. server-rendered static-first ui (works with zero js),
 js enhancement for in-place saves. spec: docs/spec.md.
+
+human login is unified auth (spec unified-auth slice 2): oidc-lite
+code+PKCE against auth.casuconsulto.click, client `elicit`,
+scopes elicit:sessions:read / elicit:sessions:answer. no passcode
+form. agent session-create token unchanged.
 """
 import argparse
 import hashlib
@@ -18,8 +23,11 @@ import re
 import secrets
 import sqlite3
 import time
+import sys
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oidc_auth
 
 KINDS = {"pairwise", "verdict", "choice", "rating", "note", "image-verdict",
          "tuple"}
@@ -89,6 +97,9 @@ def init_db():
           item_id TEXT PRIMARY KEY REFERENCES items(id),
           session_id TEXT NOT NULL, value TEXT NOT NULL, note TEXT DEFAULT '',
           created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS audit_log(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, principal_id TEXT,
+          action TEXT NOT NULL, session_id TEXT, created_at INTEGER NOT NULL);
         """)
 
 
@@ -337,39 +348,26 @@ def save_response(c, sid, item_id, value, note=""):
 
 
 # ---------- auth ----------
+def oidc():
+    """unified-auth client for this surface (registry: client elicit)."""
+    db_dir = os.path.dirname(os.path.abspath(CFG.get("db") or "elicit.db"))
+    return oidc_auth.OIDCClient(
+        client_id=env("OIDC_CLIENT_ID") or "elicit",
+        secret_var=env("OIDC_SECRET_VAR") or "AUTH_CLIENT_ELICIT_SECRET",
+        redirect_uri=env("OIDC_REDIRECT_URI")
+        or "https://elicit.casuconsulto.click/auth/callback",
+        scopes=["elicit:sessions:read", "elicit:sessions:answer"],
+        cookie="__Host-elicit_session",
+        session_file=os.path.join(db_dir, "oidc-sessions.json"),
+        session_file_var="ELICIT_OIDC_SESSION_FILE",
+        old_cookies=("elicit_session", "ratify_session"))
 def auth_configured():
-    """true when passcode hash, session secret, and agent token are all set."""
-    return bool(os.environ.get("CASU_UI_PASSCODE_HASH")
-                and env("SECRET") and env("AGENT_TOKEN"))
-
-
-def session_cookie():
-    """signed session cookie value: expiry unix time + hmac-sha256 of it, 30-day life."""
-    exp = str(now() + 30 * 86400)
-    sig = hmac.new(env("SECRET").encode(), exp.encode(),
-                   hashlib.sha256).hexdigest()
-    return f"{exp}.{sig}"
-
-
-def cookie_ok(val):
-    """true when val is an unexpired session_cookie() value with a valid signature."""
-    try:
-        exp, sig = val.split(".", 1)
-        want = hmac.new(env("SECRET").encode(), exp.encode(),
-                        hashlib.sha256).hexdigest()
-        return int(exp) > now() and hmac.compare_digest(sig, want)
-    except Exception:
-        return False
-
-
-def cookie_header():
-    """Set-Cookie header value for a fresh session cookie (HttpOnly, SameSite=Lax, Secure)."""
-    # Lax, not Strict: oz arrives by tapping links in other apps, and
-    # Strict withholds the cookie on cross-site top-level GETs, which
-    # showed a passcode prompt despite a valid session (2026-12-23).
-    # Lax still withholds on cross-site POSTs.
-    return (f"elicit_session={session_cookie()}; Path=/; HttpOnly; "
-            "SameSite=Lax; Secure; Max-Age=2592000")
+    """true when agent token and the oidc client secret are both set."""
+    return bool(env("AGENT_TOKEN") and oidc().configured)
+def audit(c, principal_id, action, session_id=None):
+    c.execute("INSERT INTO audit_log(principal_id, action, session_id,"
+              " created_at) VALUES (?,?,?,?)",
+              (principal_id, action, session_id, now()))
 
 
 def safe_next(nxt):
@@ -919,7 +917,7 @@ def ansi_html(lines):
 
 
 
-def item_html(sess, item):
+def item_html(sess, item, csrf=""):
     """render one item card: prompt, kind-specific subject/images, and its respond form with saved state."""
     p, resp = item["payload"], item["response"]
     cur = (resp or {}).get("value", {})
@@ -945,7 +943,8 @@ def item_html(sess, item):
         for side in ("a", "b"):
             out.append(f'<div class="reply"><b>reply {side}</b>\n{esc(p.get(side, ""))}</div>')
     form = [f'<form method="post" data-ajax action="/s/{esc(sess["id"])}/respond">',
-            f'<input type="hidden" name="item_id" value="{esc(item["id"])}">']
+            f'<input type="hidden" name="item_id" value="{esc(item["id"])}">',
+            f'<input type="hidden" name="csrf" value="{esc(csrf)}">']
     if item["kind"] == "tuple":
         # generalized x-tuple of one data type; members labeled a/b/c/…
         # unless the payload labels them, no other labeling. answer is
@@ -1051,19 +1050,8 @@ def item_html(sess, item):
     return "".join(out)
 
 
-def login_page(nxt="/", error=""):
-    """passcode login page; nxt is the post-login redirect, error shows above the form."""
-    err = f"<p><b>{esc(error)}</b></p>" if error else ""
-    return page("elicit — login", f"""
-<h1>elicit</h1>{err}<form id="login" method="post" action="/login">
-<input type="hidden" name="next" value="{esc(safe_next(nxt))}">
-<label>passcode <input type="password" name="passcode"
-autocomplete="current-password"></label>
-<button type="submit">log in</button></form>""")
-
-
 class Handler(BaseHTTPRequestHandler):
-    """http handler: healthz/assets/media, passcode login, session ui, and the agent api. see module docstring."""
+    """http handler: healthz/assets/media, oidc login, session ui, and the agent api. see module docstring."""
     protocol_version = "HTTP/1.1"
     def log_message(self, *a):
         pass
@@ -1089,16 +1077,41 @@ class Handler(BaseHTTPRequestHandler):
     def redirect(self, to, extra=None):
         self.send_body(303, "", extra={"location": to, **(extra or {})})
 
+    def session(self):
+        """live unified-auth property session dict, or None."""
+        if not hasattr(self, "_session"):
+            self._session = oidc().live_session(
+                self.headers.get("cookie", ""))
+        return self._session
     def authed(self):
         auth = self.headers.get("authorization", "")
-        if auth.startswith("Bearer ") and hmac.compare_digest(
-                auth[7:], env("AGENT_TOKEN") or "\0"):
+        if auth.startswith("Bearer ") and env("AGENT_TOKEN") and \
+                hmac.compare_digest(auth[7:], env("AGENT_TOKEN")):
             return "agent"
-        for part in self.headers.get("cookie", "").split(";"):
-            k, _, v = part.strip().partition("=")
-            if k in ("elicit_session", "ratify_session") and cookie_ok(v):
-                return "oz"
-        return None
+        return "oz" if self.session() else None
+    def scope_ok(self, scope):
+        return oidc_auth.OIDCClient.require_scope(self.session(), scope)
+    def csrf_ok(self, data=None):
+        given = self.headers.get("x-csrf-token") or \
+            (data or {}).get("csrf") or ""
+        if isinstance(given, list):
+            given = given[0] if given else ""
+        return oidc_auth.OIDCClient.csrf_ok(self.session(), given)
+    def send_headers(self, status, headers, body=b""):
+        self.send_response(status)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        self.end_headers()
+        if body and not getattr(self, "head_only", False):
+            self.wfile.write(body)
+    def _csrf(self):
+        sess = self.session()
+        return sess["csrf"] if sess else ""
+    def begin_login(self, return_to):
+        status, headers, body = oidc().begin_login(return_to)
+        return self.send_headers(status, headers, body.encode())
 
     def read_body(self):
         n = int(self.headers.get("content-length") or 0)
@@ -1128,7 +1141,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/healthz":
             return self.send_json(200, {"ok": True, "service": "elicit",
                                         "channel": CFG.get("channel", "dev"),
-                                        "auth_configured": auth_configured()})
+                                        "auth_configured": auth_configured(),
+                                        "oidc_configured": oidc().configured})
         if path == "/.deploy-token" or path.startswith("/assets/"):
             fp = os.path.join(CFG["root"], path.lstrip("/"))
             if os.path.isfile(fp) and os.path.abspath(fp).startswith(os.path.abspath(CFG["root"])):
@@ -1155,8 +1169,11 @@ class Handler(BaseHTTPRequestHandler):
                 # audio is private-test material (copyrighted human +
                 # suno tracks): oz cookie or agent bearer only, never
                 # public. range requests for ios safari seeking.
-                if not auth_configured() or not self.authed():
-                    return self.send_json(401, {"error": "auth required"})
+                if self.authed() != "agent" and \
+                        not self.scope_ok("elicit:sessions:read"):
+                    return self.send_json(
+                        401 if not self.session() else 403,
+                        {"error": "elicit:sessions:read required"})
                 size = os.path.getsize(fp)
                 try:
                     rng = parse_range(self.headers.get("range"), size)
@@ -1181,15 +1198,48 @@ class Handler(BaseHTTPRequestHandler):
             # browser from re-requesting hundreds per page load
             return self.send_body(200, open(fp, "rb").read(), ctype,
                                   cache="public, max-age=604800, immutable")
-        if not auth_configured():
+        qs = urllib.parse.parse_qs(
+            urllib.parse.urlparse(self.path).query)
+        if path == "/login":
+            if self.session():
+                return self.redirect(safe_next(qs.get("next", ["/"])[0]))
+            return self.begin_login(qs.get("next", ["/"])[0])
+        if path == "/auth/callback":
+            status, headers, body, sess = oidc().handle_callback(
+                qs, self.headers.get("cookie", ""))
+            if sess:
+                with db() as c:
+                    audit(c, sess["principal_id"], "oidc-login")
+            return self.send_headers(status, headers, body.encode())
+        if path == "/logout":
+            status, headers, body = oidc().end_session(
+                self.headers.get("cookie", ""), "/")
+            return self.send_headers(status, headers, body.encode())
+        if path == "/api/session":
+            sess = self.session()
+            return self.send_json(200, {"ok": True,
+                "who": self.authed(),
+                "principal_id": sess["principal_id"] if sess else None,
+                "username": sess.get("username") if sess else None,
+                "scopes": sess.get("scopes") if sess else [],
+                "csrf": sess.get("csrf") if sess else None})
+        if not env("AGENT_TOKEN") and not oidc().configured:
             return self.send_json(503, {"error": "auth unconfigured"})
         who = self.authed()
         if path.startswith("/api/"):
-            if not who:
-                return self.send_json(401, {"error": "auth required"})
+            if who != "agent" and \
+                    not self.scope_ok("elicit:sessions:read"):
+                return self.send_json(
+                    401 if not self.session() else 403,
+                    {"error": "elicit:sessions:read required"})
             return self.api_get(path)
-        if not who:
-            return self.send_body(200, login_page(path))
+        if who != "agent" and \
+                not self.scope_ok("elicit:sessions:read"):
+            if self.session():
+                return self.send_body(403, page(
+                    "elicit",
+                    "<p>elicit:sessions:read scope required</p>"))
+            return self.begin_login(path)
         with db() as c:
             if path == "/":
                 rows = c.execute("SELECT * FROM sessions ORDER BY updated_at DESC").fetchall()
@@ -1201,8 +1251,7 @@ class Handler(BaseHTTPRequestHandler):
                     f'<div>{esc(r["purpose"])}</div>'
                     f'<div class="muted">{esc(r["decision_rule"])}</div></div>'
                     for r in rows) or "<p>no sessions yet.</p>"
-                return self.send_body(200, page("elicit", f"<h1>sessions</h1>{cards}"),
-                                      extra={"set-cookie": cookie_header()})
+                return self.send_body(200, page("elicit", f"<h1>sessions</h1>{cards}"))
             m = re.match(r"^/s/([a-z0-9-]+)(/one|/list)?$", path)
             if m:
                 sess = get_session(c, m.group(1))
@@ -1221,7 +1270,7 @@ class Handler(BaseHTTPRequestHandler):
                 seen = f"elicit_seen_{sess['id']}=1" in \
                     self.headers.get("cookie", "")
                 begin = qs.get("begin", [None])[0] == "1"
-                cookies = [cookie_header()]
+                cookies = []
                 if (begin or m.group(2) or qs.get("item")) and not seen:
                     cookies.append(
                         f"elicit_seen_{sess['id']}=1; Path=/s/{sess['id']}; "
@@ -1269,10 +1318,12 @@ class Handler(BaseHTTPRequestHandler):
                     f'<div class="progress-track"><i id="progfill" style="width:{pct}%">'
                     '</i></div>')
                 done = (f'<form method="post" action="/s/{sid}/done">'
+                        f'<input type="hidden" name="csrf" '
+                        f'value="{esc(self._csrf())}">'
                         '<button type="submit">done</button></form>')
                 nav = ""
                 if listing:
-                    body = "".join(item_html(sess, i) for i in sess["items"])
+                    body = "".join(item_html(sess, i, self._csrf()) for i in sess["items"])
                     nav = f'<div class="bottomnav">{done}</div>'
                 else:
                     # one at a time is the shape: first unanswered,
@@ -1294,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
                                     '<button type="button">skip → <kbd>s</kbd>'
                                     '</button></a>')
                         nav += done + "</div>"
-                        body = item_html(sess, nxt)
+                        body = item_html(sess, nxt, self._csrf())
                     else:
                         body = ('<div class="card"><p>all answered. 🎉</p>'
                                 + done + '</div>')
@@ -1341,20 +1392,31 @@ class Handler(BaseHTTPRequestHandler):
     def _post(self):
         path = urllib.parse.urlparse(self.path).path
         raw = self.read_body()
-        if not auth_configured():
+        if path == "/logout":
+            if self.session() and not self.csrf_ok(
+                    urllib.parse.parse_qs(raw.decode(errors="ignore"))):
+                return self.send_json(403, {"error": "csrf required"})
+            status, headers, body = oidc().end_session(
+                self.headers.get("cookie", ""), "/")
+            return self.send_headers(status, headers, body.encode())
+        if not env("AGENT_TOKEN") and not oidc().configured:
             return self.send_json(503, {"error": "auth unconfigured"})
-        if path == "/login":
-            form = urllib.parse.parse_qs(raw.decode())
-            nxt = safe_next(form.get("next", ["/"])[0])
-            given = hashlib.sha256((form.get("passcode", [""])[0]).encode()).hexdigest()
-            if hmac.compare_digest(given, os.environ["CASU_UI_PASSCODE_HASH"]):
-                return self.redirect(nxt, {"set-cookie": cookie_header()})
-            # no set-cookie here: a wrong passcode must not clear a
-            # valid existing session
-            return self.send_body(401, login_page(nxt, "wrong passcode."))
         who = self.authed()
         if not who:
             return self.send_json(401, {"error": "auth required"})
+        if who == "oz":
+            # session writes: answer scope + csrf, distinct from read
+            if not self.scope_ok("elicit:sessions:answer"):
+                return self.send_json(
+                    403, {"error": "elicit:sessions:answer required"})
+            form = urllib.parse.parse_qs(raw.decode(errors="ignore"))
+            try:
+                body_csrf = json.loads(raw or b"{}").get("csrf")
+            except Exception:
+                body_csrf = None
+            if not self.csrf_ok({"csrf": form.get("csrf")
+                                 or body_csrf}):
+                return self.send_json(403, {"error": "csrf required"})
         try:
             with db() as c:
                 if path == "/api/sessions":
@@ -1376,6 +1438,9 @@ class Handler(BaseHTTPRequestHandler):
                                   "reopen": "open"}[action]
                         c.execute("UPDATE sessions SET status=?, updated_at=? WHERE id=?",
                                   (status, now(), sid))
+                    if who == "oz":
+                        audit(c, self.session()["principal_id"],
+                              action, sid)
                     return self.send_json(200, get_session(c, sid))
                 m = re.match(r"^/s/([a-z0-9-]+)/(respond|done)$", path)
                 if m:
@@ -1383,6 +1448,9 @@ class Handler(BaseHTTPRequestHandler):
                     if action == "done":
                         c.execute("UPDATE sessions SET status='done', updated_at=? WHERE id=?",
                                   (now(), sid))
+                        if who == "oz":
+                            audit(c, self.session()["principal_id"],
+                                  "done", sid)
                         return self.redirect(f"/s/{sid}")
                     form = urllib.parse.parse_qs(raw.decode())
                     kind_row = c.execute(
@@ -1451,6 +1519,9 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(400, {"error": "choice required"})
                     save_response(c, sid, form["item_id"][0], value,
                                   form.get("note", [""])[0])
+                    if who == "oz":
+                        audit(c, self.session()["principal_id"],
+                              "respond", sid)
                     if self.headers.get("x-elicit-ajax") or self.headers.get("x-ratify-ajax"):
                         sess = get_session(c, sid)
                         return self.send_json(200, {"ok": True,

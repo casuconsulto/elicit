@@ -11,8 +11,7 @@ import urllib.error
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
-os.environ["CASU_UI_PASSCODE_HASH"] = hashlib.sha256(b"test-pass").hexdigest()
-os.environ["ELICIT_SECRET"] = "test-secret"
+os.environ["AUTH_CLIENT_ELICIT_SECRET"] = "test-client-secret"
 os.environ["ELICIT_AGENT_TOKEN"] = "test-agent-token"
 import app  # noqa: E402
 
@@ -30,6 +29,19 @@ class ElicitTest(unittest.TestCase):
         app.CFG["root"] = cls.tmp
         app.CFG["channel"] = "prod"
         app.init_db()
+        # seeded unified-auth property session (real oidc flow:
+        # test_oidc_auth.py)
+        import time as _t
+        rec = {"principal_id": "principal-test-1", "username": "oz",
+               "scopes": ["openid", "profile",
+                          "elicit:sessions:read",
+                          "elicit:sessions:answer"],
+               "csrf": "test-csrf", "created_at": int(_t.time()),
+               "expires_at": int(_t.time()) + 86400,
+               "introspected_at": int(_t.time())}
+        with open(os.path.join(cls.tmp, "oidc-sessions.json"), "w") as f:
+            json.dump({hashlib.sha256(
+                b"test-session-token").hexdigest(): rec}, f)
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
@@ -48,6 +60,7 @@ class ElicitTest(unittest.TestCase):
             headers["authorization"] = f"Bearer {token}"
         if cookie:
             headers["cookie"] = cookie
+            headers.setdefault("x-csrf-token", "test-csrf")
         r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}",
                                    data=data, method=method, headers=headers)
         opener = urllib.request.build_opener(NoRedirect)
@@ -84,8 +97,7 @@ class ElicitTest(unittest.TestCase):
                                   body={"id": "t2", "title": "x", "items": [
                                       {"kind": "nope", "payload": {}}]})[0], 400)
         # oz login + static-first ui contains items without js
-        code, _, headers = self.req("POST", "/login", form="passcode=test-pass")
-        cookie = headers["set-cookie"].split(";")[0]
+        cookie = "__Host-elicit_session=test-session-token"
         code, body, _ = self.req("GET", "/s/t1/list", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertIn("aaa", body)
@@ -113,14 +125,12 @@ class ElicitTest(unittest.TestCase):
         health = json.loads(body)
         self.assertEqual(health["service"], "elicit")
         self.assertEqual(health["channel"], "prod")
-        # prod login page: canonical og, passcode gate, no dev pill
-        code, body, _ = self.req("GET", "/")
-        self.assertEqual(code, 200)
-        self.assertIn("elicit", body)
-        self.assertIn("passcode", body)
-        self.assertIn("https://elicit.casuconsulto.click/assets/og.png", body)
-        self.assertNotIn("under development", body)
-        self.assertNotIn("ratify.dev", body)
+        # unauthed root: 303 to the IdP authorize (unified auth)
+        code, body, headers = self.req("GET", "/")
+        self.assertEqual(code, 303)
+        self.assertIn("auth.casuconsulto.click/authorize?",
+                      headers["location"])
+        self.assertIn("client_id=elicit", headers["location"])
         code, body, _ = self.req("GET", "/s/t1/list", cookie=cookie)
         # member grid renders server-side, options labelled
         self.assertIn('class="grid"', body)
@@ -147,8 +157,7 @@ class ElicitTest(unittest.TestCase):
                  "images": ["/media/x.jpg"], "options": ["group-right", "split"]}},
             ]})
         self.assertEqual(code, 201, body)
-        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
-        cookie = headers["set-cookie"].split(";")[0]
+        cookie = "__Host-elicit_session=test-session-token"
         answers = ["item_id=t-sel-1&choice=b", "item_id=t-sel-2&choice=wrong",
                    "item_id=t-sel-3&choice=blue", "item_id=t-sel-4&rating=4",
                    "item_id=t-sel-5&choice=split"]
@@ -183,55 +192,43 @@ class ElicitTest(unittest.TestCase):
 
 
     def test_session_survives_cross_site_arrival_and_back(self):
-        # login cookie is Lax: Strict withheld it on cross-site
-        # top-level GETs (link tapped in another app), showing a
-        # passcode prompt despite a valid session (2026-12-23)
-        code, _, headers = self.req("POST", "/login",
-                                    form="passcode=test-pass&next=/s/t1")
+        # unauthed deep link: 303 to IdP authorize carrying the
+        # return path in the signed pending cookie; session cookie
+        # is __Host- Lax (Strict withheld it on cross-site top-level
+        # GETs, 2026-12-23) — minted at /auth/callback, covered in
+        # test_oidc_auth.py.
+        code, body, headers = self.req("GET", "/s/t1")
         self.assertEqual(code, 303)
-        self.assertEqual(headers["location"], "/s/t1")
-        set_cookie = headers["set-cookie"]
-        self.assertIn("SameSite=Lax", set_cookie)
-        self.assertIn("HttpOnly", set_cookie)
-        self.assertIn("Secure", set_cookie)
-        self.assertIn("Path=/", set_cookie)
-        cookie = set_cookie.split(";")[0]
-        # authed page reissues cookie (upgrades old Strict cookie)
-        code, body, headers = self.req("GET", "/s/t1", cookie=cookie)
-        self.assertEqual(code, 200)
-        self.assertIn("SameSite=Lax", headers["set-cookie"])
-        self.assertEqual(headers["cache-control"], "no-store")
-        # wrong passcode: form rerendered with next, cookie NOT cleared,
-        # existing session still valid afterwards
-        code, body, headers = self.req(
-            "POST", "/login", cookie=cookie,
-            form="passcode=nope&next=/s/t1")
-        self.assertEqual(code, 401)
-        self.assertIn("wrong passcode", body)
-        self.assertIn('name="next" value="/s/t1"', body)
-        self.assertIsNone(headers.get("set-cookie"))
-        code, body, _ = self.req("GET", "/s/t1/list", cookie=cookie)
+        self.assertIn("/authorize?", headers["location"])
+        self.assertIn("code_challenge_method=S256",
+                      headers["location"])
+        pending = headers["set-cookie"]
+        self.assertIn("__Host-elicit_session_pending=", pending)
+        self.assertIn("SameSite=Lax", pending)
+        self.assertIn("HttpOnly", pending)
+        self.assertIn("Secure", pending)
+        # old passcode-era cookies never accepted
+        for old_cookie in ("elicit_session=999.x",
+                           "ratify_session=999.x"):
+            code, body, headers = self.req(
+                "GET", "/s/t1", cookie=old_cookie)
+            self.assertEqual(code, 303)
+        # seeded session still valid; authed html no-store
+        cookie = "__Host-elicit_session=test-session-token"
+        code, body, headers = self.req("GET", "/s/t1/list",
+                                       cookie=cookie)
         self.assertEqual(code, 200)
         self.assertIn("aaa", body)
-        # unauthed deep link: login carries next back to the session
-        code, body, _ = self.req("GET", "/s/t1")
-        self.assertEqual(code, 200)
-        self.assertIn('name="next" value="/s/t1"', body)
-        # open-redirect next refused
-        code, _, headers = self.req(
-            "POST", "/login", form="passcode=test-pass&next=//evil.example")
-        self.assertEqual(headers["location"], "/")
+        self.assertEqual(headers["cache-control"], "no-store")
         # image click is a lightbox, not a navigation away
-        code, body, _ = self.req("GET", "/s/t1/list", cookie=cookie)
         self.assertIn('class="zoom"', body)
         self.assertIn("zoom.classList.add('open')", body)
-        # bfcache-restored login page reloads instead of prompting
-        self.assertIn("e.persisted", body)
         # media is cacheable; authed html is not
         media = os.path.join(self.tmp, "media", "reaction-families", "aa")
         os.makedirs(media, exist_ok=True)
         open(os.path.join(media, "a.jpg"), "wb").write(b"fake-jpeg")
-        code, _, headers = self.req("GET", "/media/reaction-families/aa/a.jpg")
+        code, _, headers = self.req(
+            "GET", "/media/reaction-families/aa/a.jpg")
         self.assertEqual(code, 200)
         self.assertIn("immutable", headers["cache-control"])
 
@@ -283,8 +280,7 @@ class ElicitTest(unittest.TestCase):
                     "members": [{"src": "/media/ai-radar/q03-a.mp3"},
                                 {"src": "/media/ai-radar/q03-b.mp3"}]}}]})
         self.assertEqual(code, 201, body)
-        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
-        cookie = headers["set-cookie"].split(";")[0]
+        cookie = "__Host-elicit_session=test-session-token"
         for view in ("/s/t-tuple?begin=1", "/s/t-tuple/one"):
             code, body, _ = self.req("GET", view, cookie=cookie)
             self.assertEqual(code, 200)
@@ -402,8 +398,7 @@ class ElicitTest(unittest.TestCase):
                     "members": [{"src": "/media/x/q02-a.mp3"},
                                 {"src": "/media/x/q02-b.mp3"}]}}]})
         self.assertEqual(code, 201, body)
-        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
-        cookie = headers["set-cookie"].split(";")[0]
+        cookie = "__Host-elicit_session=test-session-token"
         code, body, _ = self.req("GET", "/s/t-listen/list", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertNotIn("a.form", body)
@@ -496,8 +491,7 @@ class ElicitTest(unittest.TestCase):
                          "peaks": [0.1, 2.5, -1, 0.9]},  # clamped in render
                         {"src": "/media/ai-radar/q01-b.mp3"}]}}]})
         self.assertEqual(code, 201, body)
-        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
-        cookie = headers["set-cookie"].split(";")[0]
+        cookie = "__Host-elicit_session=test-session-token"
         code, body, _ = self.req("GET", "/s/t-wave/list", cookie=cookie)
         self.assertEqual(code, 200)
         # waveform only for the member with peaks; plain player fallback
@@ -579,8 +573,7 @@ class ElicitTest(unittest.TestCase):
         self.assertEqual(code, 416)
         self.assertEqual(headers["content-range"], "bytes */100")
         # oz cookie works too; traversal still refused, even encoded
-        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
-        cookie = headers["set-cookie"].split(";")[0]
+        cookie = "__Host-elicit_session=test-session-token"
         self.assertEqual(self.req("GET", "/media/ai-radar/q01-a.mp3",
                                   cookie=cookie)[0], 200)
         self.assertEqual(self.req("GET", "/media/../t.db",
@@ -628,8 +621,7 @@ class ElicitTest(unittest.TestCase):
                     "track_engagement": True,
                     "members": [{"text": long_text}, {"text": "short"}]}}]})
         self.assertEqual(code, 201, body)
-        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
-        cookie = headers["set-cookie"].split(";")[0]
+        cookie = "__Host-elicit_session=test-session-token"
         code, body, _ = self.req("GET", "/s/t-rc/list", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertIn("<dt>name</dt><dd>alpha</dd>", body)
@@ -676,8 +668,7 @@ class ElicitTest(unittest.TestCase):
                              "payload": {"prompt": "ok?",
                                          "options": ["yes", "no"]}}]})
         self.assertEqual(code, 201, body)
-        _, _, headers = self.req("POST", "/login", form="passcode=test-pass")
-        cookie = headers["set-cookie"].split(";")[0]
+        cookie = "__Host-elicit_session=test-session-token"
         code, body, _ = self.req("GET", "/s/t-front", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertIn("why this exists", body)
@@ -717,8 +708,7 @@ class ElicitTest(unittest.TestCase):
                             "ansi_lines": ["\x0376,30\u258d \x02bold\x0f plain",
                                            "\x1b[31mred\x1b[0m <script>"]}}]})
         self.assertEqual(code, 201, body)
-        code, _, headers = self.req("POST", "/login", form="passcode=test-pass")
-        cookie = headers.get("set-cookie", "").split(";")[0]
+        cookie = "__Host-elicit_session=test-session-token"
         code, body, _ = self.req("GET", "/s/t-ansi?begin=1", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertIn('class="ansi"', body)
