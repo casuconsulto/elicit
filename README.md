@@ -7,8 +7,8 @@ saves live to the box. oz says "done", the agent reads results from the
 api. no export-by-hand, no one-off judge pages. ratification — oz
 approving or rejecting a proposal — is one session type among several.
 
-live: https://elicit.casuconsulto.click/ — log in with the casu
-passcode, pick a session, tap. one item at a time by default (list view linked), phone-sized answer buttons, shortcut keys on desktop. "i'm done"
+live: https://elicit.casuconsulto.click/ — log in via unified
+auth (auth.casuconsulto.click), pick a session, tap. one item at a time by default (list view linked), phone-sized answer buttons, shortcut keys on desktop. "i'm done"
 button at the bottom when finished. answers save as you tap; stopping
 halfway is fine, progress is kept. dev instance (same code, separate
 data): https://elicit.dev.casuconsulto.click/.
@@ -18,9 +18,9 @@ data): https://elicit.dev.casuconsulto.click/.
 create a session (token in `~/.config/elicit/agent-token`, never printed):
 
 ```sh
-python3 tools/elicit.py create session.json   # prints the session url
-python3 tools/elicit.py results <session-id>  # after oz says done
-python3 tools/elicit.py list
+bun tools/elicit.js create session.json   # prints the session url
+bun tools/elicit.js results <session-id>  # after oz says done
+bun tools/elicit.js list
 ```
 
 `ELICIT_URL` overrides the base (default canonical; point it at the dev
@@ -63,7 +63,7 @@ tuple extras, all opt-in per item:
   re-tap needed; a flush before answering saves totals without
   counting as answered, and never overwrites selection or note.
 - audio members may carry `peaks` (normalized amplitudes,
-  `tools/peaks.py <file>` computes them): the player renders a
+  `tools/peaks.js <file>` computes them): the player renders a
   waveform that fills along progress with a playhead,
   furthest-listened tick, and time readout; tap seeks. no peaks =
   plain player.
@@ -93,12 +93,17 @@ mcp.casuconsulto.click/elicit), which holds the token server-side.
 
 ## run / deploy
 
-stdlib python3, sqlite (wal) beside the service, outside the deploy dist
-so redeploys never wipe answers.
+javascript (bun, stdlib only, bun:sqlite wal) beside the service,
+outside the deploy dist so redeploys never wipe answers. ported
+from python 2026-12-31 (oz python->js port); python in git history
+is the rollback. prod environment resident; dev environment is an
+on-demand tenant (systemd socket-activated, idle-evicted after
+600s), same ec2 host, separate db/dir — environments are logical
+separation, placement independent of environment.
 
 ```sh
-python3 server/app.py --root . --port 8127 --db /tmp/elicit.db
-python3 -m unittest discover tests
+bun server/app.js --root . --port 8127 --db /tmp/elicit.db
+bun test tests/
 ```
 
 human login is unified auth (oidc client `elicit` at

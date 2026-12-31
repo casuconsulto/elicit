@@ -70,7 +70,7 @@ oz says "done" in chat; the agent GETs results. no files change hands.
   head + expand. every type has a text fallback rendering.
   pattern-grid/theme/video named debt (specs/elicit.md inventory).
   audio members may carry peaks (2-400 normalized amplitudes,
-  tools/peaks.py computes them via ffmpeg): waveform bars fill/darken
+  tools/peaks.js computes them via ffmpeg): waveform bars fill/darken
   along progress with a playhead marker, furthest-listened tick
   (tracked items), and time readout — opacity/marker/numbers, never
   color alone; tap/click or arrow keys seek. no peaks = plain
@@ -88,7 +88,7 @@ oz says "done" in chat; the agent GETs results. no files change hands.
 - POST /api/sessions/<id>/done | /close | /reopen
 - GET /healthz (unauth, minimal)
 
-## ui (oz, passcode session)
+## ui (oz, unified-auth session)
 
 server-rendered, static-first: every page works with zero javascript
 (plain forms); js only enhances (in-place save, progress). lowercase,
@@ -98,9 +98,10 @@ session list -> list view (all items) or one-by-one (next unanswered).
 
 ## auth
 
-- oz ui writes: passcode (shared casu passcode hash) -> hmac session
-  cookie. passkey enrollment is a later slice (per-host rp rule,
-  kb/auth.md); passcode is the bootstrap/fallback meanwhile.
+- oz ui writes: unified auth oidc-lite code+PKCE (client `elicit`,
+  scopes elicit:sessions:read/answer) -> opaque server-side property
+  session, `__Host-elicit_session` cookie (HttpOnly, Secure,
+  SameSite=Lax, 24h). passcode door removed in unified-auth slice 2.
 - agent api: bearer token from ~/.config/elicit/agent-token, assembled
   into the box .env by the driver (env_files), never in git/chat/logs.
 - media: images under /media/… ungated (memes, oz dec 22); audio
@@ -113,11 +114,15 @@ session list -> list view (all items) or one-by-one (next unanswered).
 ## storage / deploy
 
 per-service sqlite, typed tables, wal, one db on the box outside the
-deploy dist so redeploys never wipe responses. canonical
-elicit.casuconsulto.click (service channel, unit elicit, db
-/srv/projects/elicit/elicit.db) + dev elicit.dev.casuconsulto.click
-(dev channel, unit dev-elicit, own db seeded from the pre-rename dev
-db; canonical db likewise seeded so live sessions survived the flip).
+deploy dist so redeploys never wipe responses. javascript/bun
+(server/app.js + server/oidc.js; ported from python 2026-12-31,
+byte-parity differential vs the python service on the same db).
+canonical elicit.casuconsulto.click (service channel, unit elicit
+resident, db /srv/projects/elicit/elicit.db) + dev
+elicit.dev.casuconsulto.click (dev channel, unit dev-elicit
+socket-activated on-demand tenant, idle exit 600s, own db; same ec2
+host — environments are logical separation, placement independent
+of environment). preview is static assets only (no process).
 ratify.dev redirects to canonical. env: ELICIT_SECRET /
 ELICIT_AGENT_TOKEN / ELICIT_CHANNEL (RATIFY_* read as fallback during
 the rename). static fallback: session export json via results endpoint.
@@ -129,7 +134,7 @@ the rename). static fallback: session export json via results endpoint.
   sampled member thumbs ship to `media/` beside the db on the box
   (outside dist, never in git) and serve at `/media/…` — oz dec 22:
   "dude it's a bunch of memes", no separate gate. first pool+sampler
-  session: tools/groups_session.py materializes groups-families-1
+  session: tools/groups_session.js materializes groups-families-1
   (96 largest families, stratified by kind) from families.json.
   refresh mode (`--prior <session-export.json> --session-id ID`)
   carries the prior session's unanswered items (rebuilt from the
